@@ -34,7 +34,7 @@ func newHandler(ctx context.Context, routes []route, transport http.RoundTripper
 		for _, path := range allowedPaths {
 			upstreamUp.WithLabelValues(r.Upstream, path).Set(0)
 		}
-		c := newUpstreamCache(r.Upstream, transport, log.With("upstream", r.Upstream), upstreamUp)
+		c := newUpstreamCache(r, transport, log.With("upstream", r.Upstream), upstreamUp)
 		go c.monitor(ctx, allowedPaths, monitorInterval)
 		caches[r.Host] = c
 		log.With("host", r.Host, "upstream", r.Upstream).Info("registered route")

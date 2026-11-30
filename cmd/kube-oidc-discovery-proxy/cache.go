@@ -64,6 +64,7 @@ func (e *cachedResponse) write(w http.ResponseWriter) {
 // fetched or cached. singleflight collapses concurrent fetches of the same path.
 type upstreamCache struct {
 	upstream   string
+	publicHost string
 	transport  http.RoundTripper
 	log        *slog.Logger
 	upstreamUp *prometheus.GaugeVec
@@ -75,9 +76,10 @@ type upstreamCache struct {
 	failedAt map[string]time.Time
 }
 
-func newUpstreamCache(upstream string, transport http.RoundTripper, log *slog.Logger, upstreamUp *prometheus.GaugeVec) *upstreamCache {
+func newUpstreamCache(r route, transport http.RoundTripper, log *slog.Logger, upstreamUp *prometheus.GaugeVec) *upstreamCache {
 	return &upstreamCache{
-		upstream:   upstream,
+		upstream:   r.Upstream,
+		publicHost: r.Host,
 		transport:  transport,
 		log:        log,
 		upstreamUp: upstreamUp,
@@ -166,7 +168,8 @@ func (c *upstreamCache) fetch(ctx context.Context, path string) (*cachedResponse
 	if len(body) > maxBodyBytes {
 		return nil, fmt.Errorf("upstream body exceeds %d bytes", maxBodyBytes)
 	}
-	if err := validateDocument(path, body); err != nil {
+	body, err = prepareDocument(path, body, c.publicHost)
+	if err != nil {
 		return nil, err
 	}
 

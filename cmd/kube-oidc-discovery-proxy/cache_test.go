@@ -30,7 +30,7 @@ func newTestUpstream(t *testing.T, h http.HandlerFunc) (*httptest.Server, *upstr
 	t.Helper()
 	srv := httptest.NewTLSServer(h)
 	t.Cleanup(srv.Close)
-	c := newUpstreamCache(srv.Listener.Addr().String(), srv.Client().Transport, discardLogger(), newTestGauge())
+	c := newUpstreamCache(route{Host: "proxy.test", Upstream: srv.Listener.Addr().String()}, srv.Client().Transport, discardLogger(), newTestGauge())
 	return srv, c
 }
 

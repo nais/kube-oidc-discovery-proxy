@@ -152,3 +152,18 @@ func TestProxyHidesUpstreamErrors(t *testing.T) {
 		t.Errorf("upstream error leaked: %q %v", rec.Body.String(), rec.Header())
 	}
 }
+
+func TestProxyRewritesDiscoveryJWKSURI(t *testing.T) {
+	h := newTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == discoveryPath {
+			_, _ = io.WriteString(w, `{"issuer":"https://kubernetes.default.svc","jwks_uri":"https://10.0.0.1:6443/openid/v1/jwks"}`)
+			return
+		}
+		_, _ = io.WriteString(w, testJWKS)
+	})
+
+	rec := do(h, http.MethodGet, proxyHost, discoveryPath, nil)
+	if !strings.Contains(rec.Body.String(), `"jwks_uri":"https://`+proxyHost+jwksPath+`"`) {
+		t.Errorf("jwks_uri not rewritten: %s", rec.Body.String())
+	}
+}
