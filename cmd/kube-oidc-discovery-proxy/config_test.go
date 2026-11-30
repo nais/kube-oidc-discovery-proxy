@@ -5,12 +5,18 @@ import (
 )
 
 func TestParseFlagsDefaults(t *testing.T) {
-	cfg, err := parseFlags(nil)
+	cfg, err := parseFlags([]string{"--target", "one.proxy.test=one.example.com"})
 	if err != nil {
 		t.Fatalf("parse flags: %v", err)
 	}
-	if cfg.BindAddress != ":8080" || cfg.InternalBindAddress != ":8081" || cfg.LogLevel != "info" || len(cfg.Routes) != 0 {
+	if cfg.BindAddress != ":8080" || cfg.InternalBindAddress != ":8081" || cfg.LogLevel != "info" || len(cfg.Routes) != 1 {
 		t.Fatalf("unexpected defaults: %#v", cfg)
+	}
+}
+
+func TestParseFlagsRequiresTarget(t *testing.T) {
+	if _, err := parseFlags(nil); err == nil {
+		t.Fatal("expected error without --target")
 	}
 }
 

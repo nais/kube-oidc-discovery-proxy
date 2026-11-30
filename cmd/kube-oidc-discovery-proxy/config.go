@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"net/url"
@@ -39,6 +40,9 @@ func parseFlags(args []string) (Config, error) {
 	flags.Var(targets{routes: &cfg.Routes}, "target", "host=upstream route, repeatable")
 	if err := flags.Parse(args); err != nil {
 		return Config{}, err
+	}
+	if len(cfg.Routes) == 0 {
+		return Config{}, errors.New("at least one --target is required")
 	}
 	return cfg, nil
 }
