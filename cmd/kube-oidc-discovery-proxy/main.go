@@ -76,3 +76,18 @@ func newServer(addr string, h http.Handler) *http.Server {
 		MaxHeaderBytes: 16 << 10,
 	}
 }
+
+func newLogger(level string) *slog.Logger {
+	lvl := new(slog.LevelVar)
+	switch level {
+	case "debug":
+		lvl.Set(slog.LevelDebug)
+	case "warn", "warning":
+		lvl.Set(slog.LevelWarn)
+	case "error":
+		lvl.Set(slog.LevelError)
+	default:
+		lvl.Set(slog.LevelInfo)
+	}
+	return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
+}

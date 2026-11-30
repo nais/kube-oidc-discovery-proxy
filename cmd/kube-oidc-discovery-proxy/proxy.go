@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"slices"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -102,19 +101,4 @@ func internalHandler(caches map[string]*upstreamCache, reg *prometheus.Registry)
 
 	mux.Handle("GET /internal/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	return mux
-}
-
-func newLogger(level string) *slog.Logger {
-	lvl := new(slog.LevelVar)
-	switch level {
-	case "debug":
-		lvl.Set(slog.LevelDebug)
-	case "warn", "warning":
-		lvl.Set(slog.LevelWarn)
-	case "error":
-		lvl.Set(slog.LevelError)
-	default:
-		lvl.Set(slog.LevelInfo)
-	}
-	return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
 }

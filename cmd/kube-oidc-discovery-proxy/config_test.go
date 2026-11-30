@@ -44,7 +44,29 @@ func TestParseFlags(t *testing.T) {
 }
 
 func TestParseFlagsRejectsInvalidTarget(t *testing.T) {
-	if _, err := parseFlags([]string{"--target", "invalid"}); err == nil {
-		t.Fatal("expected invalid target error")
+	for _, target := range []string{
+		"invalid",
+		"=upstream.example.com",
+		"proxy.test=",
+		"proxy.test=https://upstream.example.com",
+		"proxy.test=upstream.example.com/path",
+		"proxy.test=upstream.example.com?x=1",
+		"proxy.test=user@upstream.example.com",
+		"proxy.test=:443",
+		"proxy.test/x=upstream.example.com",
+	} {
+		if _, err := parseFlags([]string{"--target", target}); err == nil {
+			t.Errorf("%q: expected invalid target error", target)
+		}
+	}
+}
+
+func TestParseFlagsAcceptsUpstreamPort(t *testing.T) {
+	cfg, err := parseFlags([]string{"--target", "proxy.test=upstream.example.com:6443"})
+	if err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	if cfg.Routes[0].Upstream != "upstream.example.com:6443" {
+		t.Errorf("unexpected route %#v", cfg.Routes[0])
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -60,9 +61,17 @@ func (t targets) String() string {
 
 func (t targets) Set(v string) error {
 	host, upstream, ok := strings.Cut(v, "=")
-	if !ok || host == "" || upstream == "" {
-		return fmt.Errorf("target must be host=upstream, got %q", v)
+	if !ok || !isHost(host) || !isHost(upstream) {
+		return fmt.Errorf("target must be host=upstream with bare host[:port] values, got %q", v)
 	}
 	*t.routes = append(*t.routes, route{Host: host, Upstream: upstream})
 	return nil
+}
+
+// isHost reports whether s is a bare host[:port] with no scheme, userinfo,
+// path, query or fragment.
+func isHost(s string) bool {
+	u, err := url.Parse("https://" + s)
+	return err == nil && u.Host == s && u.Hostname() != "" &&
+		u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
 }
