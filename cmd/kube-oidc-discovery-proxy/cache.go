@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -115,7 +116,9 @@ func (c *upstreamCache) refresh(ctx context.Context, path string) (*cachedRespon
 		if err != nil {
 			c.upstreamUp.WithLabelValues(c.upstream, path).Set(0)
 			if stale := c.cached(path); stale != nil {
-				c.log.With("path", path, "err", err).Warn("upstream fetch failed, keeping cached response")
+				safePath := strings.ReplaceAll(path, "\n", "")
+				safePath = strings.ReplaceAll(safePath, "\r", "")
+				c.log.With("path", safePath, "err", err).Warn("upstream fetch failed, keeping cached response")
 				return stale, nil
 			}
 			c.mu.Lock()
