@@ -14,18 +14,13 @@ spec:
     - host: {{ $host | quote }}
       http:
         paths:
-          - path: /.well-known/openid-configuration
+          {{- range list "/.well-known/openid-configuration" "/openid/v1/jwks" }}
+          - path: {{ . }}
             pathType: Exact
             backend:
               service:
                 name: {{ include "kube-oidc-discovery-proxy.fullname" $top }}
                 port:
                   name: http
-          - path: /openid/v1/jwks
-            pathType: Exact
-            backend:
-              service:
-                name: {{ include "kube-oidc-discovery-proxy.fullname" $top }}
-                port:
-                  name: http
+          {{- end }}
 {{- end }}

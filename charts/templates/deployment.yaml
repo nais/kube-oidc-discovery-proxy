@@ -5,7 +5,9 @@ metadata:
   labels:
     {{- include "kube-oidc-discovery-proxy.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "kube-oidc-discovery-proxy.selectorLabels" . | nindent 6 }}
