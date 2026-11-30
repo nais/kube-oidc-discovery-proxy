@@ -10,7 +10,7 @@ import (
 func TestMetricsScrapeContainsUpstreamUp(t *testing.T) {
 	routes := []route{{Host: "proxy.test", Upstream: "upstream.example.com"}}
 
-	h, err := newHandler(t.Context(), routes, http.DefaultTransport, discardLogger())
+	_, h, err := newHandlers(t.Context(), routes, http.DefaultTransport, discardLogger())
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
 	}

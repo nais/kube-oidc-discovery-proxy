@@ -11,18 +11,18 @@ import (
 
 const proxyHost = "dev-fss.proxy.test"
 
-// newTestProxy starts a TLS upstream with h and returns a handler routing
-// proxyHost to it.
-func newTestProxy(t *testing.T, h http.HandlerFunc) http.Handler {
+// newTestProxy starts a TLS upstream with h and returns the public and
+// internal handlers routing proxyHost to it.
+func newTestProxy(t *testing.T, h http.HandlerFunc) (public, internal http.Handler) {
 	t.Helper()
 	srv := httptest.NewTLSServer(h)
 	t.Cleanup(srv.Close)
 	routes := []route{{Host: proxyHost, Upstream: srv.Listener.Addr().String()}}
-	handler, err := newHandler(t.Context(), routes, srv.Client().Transport, discardLogger())
+	public, internal, err := newHandlers(t.Context(), routes, srv.Client().Transport, discardLogger())
 	if err != nil {
-		t.Fatalf("newHandler: %v", err)
+		t.Fatalf("newHandlers: %v", err)
 	}
-	return handler
+	return public, internal
 }
 
 func do(h http.Handler, method, host, target string, body io.Reader) *httptest.ResponseRecorder {
@@ -33,9 +33,9 @@ func do(h http.Handler, method, host, target string, body io.Reader) *httptest.R
 }
 
 func TestHealthzAlways200(t *testing.T) {
-	h, err := newHandler(t.Context(), nil, http.DefaultTransport, discardLogger())
+	_, h, err := newHandlers(t.Context(), nil, http.DefaultTransport, discardLogger())
 	if err != nil {
-		t.Fatalf("newHandler: %v", err)
+		t.Fatalf("newHandlers: %v", err)
 	}
 
 	for _, host := range []string{"", "some.other.host", "internal"} {
@@ -45,8 +45,47 @@ func TestHealthzAlways200(t *testing.T) {
 	}
 }
 
+func TestInternalEndpointsNotOnPublicHandler(t *testing.T) {
+	public, _ := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, testJWKS)
+	})
+	for _, path := range []string{"/internal/healthz", "/internal/readyz", "/internal/metrics"} {
+		if rec := do(public, http.MethodGet, proxyHost, path, nil); rec.Code != http.StatusNotFound {
+			t.Errorf("%s on public handler: got %d, want 404", path, rec.Code)
+		}
+	}
+}
+
+func TestReadyzWaitsForCache(t *testing.T) {
+	readyz := func(h http.Handler) int { return do(h, http.MethodGet, "", "/internal/readyz", nil).Code }
+
+	_, down := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	})
+	if got := readyz(down); got != http.StatusServiceUnavailable {
+		t.Errorf("readyz with unavailable upstream: got %d, want 503", got)
+	}
+
+	// Only the JWKS is valid, so the route is never fully cached.
+	_, partial := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, testJWKS)
+	})
+	if got := readyz(partial); got != http.StatusServiceUnavailable {
+		t.Errorf("readyz with partially cached route: got %d, want 503", got)
+	}
+
+	_, up := newTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == discoveryPath {
+			_, _ = io.WriteString(w, `{"issuer":"https://x","jwks_uri":"https://x/openid/v1/jwks"}`)
+			return
+		}
+		_, _ = io.WriteString(w, testJWKS)
+	})
+	waitFor(t, func() bool { return readyz(up) == http.StatusOK })
+}
+
 func TestProxyRejectsUnknownHostPathAndMethod(t *testing.T) {
-	h := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+	h, _ := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, testJWKS)
 	})
 
@@ -78,7 +117,7 @@ func TestNewHandlerRejectsDuplicateRouteHosts(t *testing.T) {
 		{Host: "dup.proxy.test", Upstream: "upstream1.example.com"},
 		{Host: "dup.proxy.test", Upstream: "upstream2.example.com"},
 	}
-	_, err := newHandler(t.Context(), routes, http.DefaultTransport, discardLogger())
+	_, _, err := newHandlers(t.Context(), routes, http.DefaultTransport, discardLogger())
 	if err == nil {
 		t.Fatal("expected error for duplicate host, got nil")
 	}
@@ -88,7 +127,7 @@ func TestNewHandlerRejectsDuplicateRouteHosts(t *testing.T) {
 }
 
 func TestProxyServesUpstreamResponse(t *testing.T) {
-	h := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+	h, _ := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/jwk-set+json")
 		w.Header().Set("Audit-Id", "internal")
 		_, _ = io.WriteString(w, testJWKS)
@@ -112,7 +151,7 @@ func TestProxyServesUpstreamResponse(t *testing.T) {
 func TestProxyDoesNotForwardClientRequest(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
-	h := newTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
+	h, _ := newTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		seen = append(seen, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("X-Evil")+string(b))
@@ -139,7 +178,7 @@ func TestProxyDoesNotForwardClientRequest(t *testing.T) {
 }
 
 func TestProxyHidesUpstreamErrors(t *testing.T) {
-	h := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+	h, _ := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Audit-Id", "internal")
 		http.Error(w, "system:anonymous cannot get path", http.StatusForbidden)
 	})
@@ -154,7 +193,7 @@ func TestProxyHidesUpstreamErrors(t *testing.T) {
 }
 
 func TestProxyRewritesDiscoveryJWKSURI(t *testing.T) {
-	h := newTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
+	h, _ := newTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == discoveryPath {
 			_, _ = io.WriteString(w, `{"issuer":"https://kubernetes.default.svc","jwks_uri":"https://10.0.0.1:6443/openid/v1/jwks"}`)
 			return

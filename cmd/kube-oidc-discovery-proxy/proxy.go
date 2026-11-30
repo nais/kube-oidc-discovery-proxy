@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
@@ -16,12 +17,15 @@ import (
 // consumer can validate projected service account tokens minted by that cluster.
 var allowedPaths = []string{discoveryPath, jwksPath}
 
-func newHandler(ctx context.Context, routes []route, transport http.RoundTripper, log *slog.Logger) (http.Handler, error) {
+// newHandlers returns the public handler serving the cached upstream
+// documents and the internal handler serving health, readiness and metrics.
+// They are meant for separate listeners so only the public one is exposed.
+func newHandlers(ctx context.Context, routes []route, transport http.RoundTripper, log *slog.Logger) (public, internal http.Handler, err error) {
 	// Validate for duplicate hosts before doing any work.
 	seen := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
 		if _, dup := seen[r.Host]; dup {
-			return nil, fmt.Errorf("duplicate route host %q", r.Host)
+			return nil, nil, fmt.Errorf("duplicate route host %q", r.Host)
 		}
 		seen[r.Host] = struct{}{}
 	}
@@ -40,16 +44,11 @@ func newHandler(ctx context.Context, routes []route, transport http.RoundTripper
 		log.With("host", r.Host, "upstream", r.Upstream).Info("registered route")
 	}
 
-	mux := http.NewServeMux()
+	return publicHandler(caches, log), internalHandler(caches, reg), nil
+}
 
-	mux.HandleFunc("GET /internal/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain")
-		_, _ = fmt.Fprintln(w, "ok")
-	})
-
-	mux.Handle("GET /internal/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+func publicHandler(caches map[string]*upstreamCache, log *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !slices.Contains(allowedPaths, r.URL.Path) {
 			http.NotFound(w, r)
 			return
@@ -75,7 +74,34 @@ func newHandler(ctx context.Context, routes []route, transport http.RoundTripper
 		}
 		e.write(w)
 	})
-	return mux, nil
+}
+
+func internalHandler(caches map[string]*upstreamCache, reg *prometheus.Registry) http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /internal/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprintln(w, "ok")
+	})
+
+	// Ready once every route has every path cached, so a pod never receives
+	// traffic it can only answer by fetching from the upstream.
+	mux.HandleFunc("GET /internal/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		for _, c := range caches {
+			for _, path := range allowedPaths {
+				if c.cached(path) == nil {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = fmt.Fprintf(w, "%s%s not cached\n", c.upstream, path)
+					return
+				}
+			}
+		}
+		_, _ = fmt.Fprintln(w, "ok")
+	})
+
+	mux.Handle("GET /internal/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	return mux
 }
 
 func newLogger(level string) *slog.Logger {

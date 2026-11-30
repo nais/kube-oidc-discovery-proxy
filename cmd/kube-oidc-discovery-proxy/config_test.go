@@ -9,7 +9,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse flags: %v", err)
 	}
-	if cfg.BindAddress != ":8080" || cfg.LogLevel != "info" || len(cfg.Routes) != 0 {
+	if cfg.BindAddress != ":8080" || cfg.InternalBindAddress != ":8081" || cfg.LogLevel != "info" || len(cfg.Routes) != 0 {
 		t.Fatalf("unexpected defaults: %#v", cfg)
 	}
 }
@@ -17,6 +17,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 func TestParseFlags(t *testing.T) {
 	cfg, err := parseFlags([]string{
 		"--bind-address", ":9090",
+		"--internal-bind-address", ":9091",
 		"--log-level", "debug",
 		"--target", "one.proxy.test=one.example.com",
 		"--target", "two.proxy.test=two.example.com",
@@ -25,7 +26,7 @@ func TestParseFlags(t *testing.T) {
 		t.Fatalf("parse flags: %v", err)
 	}
 
-	if cfg.BindAddress != ":9090" || cfg.LogLevel != "debug" {
+	if cfg.BindAddress != ":9090" || cfg.InternalBindAddress != ":9091" || cfg.LogLevel != "debug" {
 		t.Fatalf("unexpected config: %#v", cfg)
 	}
 	wantRoutes := []route{

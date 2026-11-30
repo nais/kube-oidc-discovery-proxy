@@ -15,22 +15,25 @@ type route struct {
 }
 
 type Config struct {
-	BindAddress string
-	LogLevel    string
-	Routes      []route
+	BindAddress         string
+	InternalBindAddress string
+	LogLevel            string
+	Routes              []route
 }
 
 func DefaultConfig() Config {
 	return Config{
-		BindAddress: ":8080",
-		LogLevel:    "info",
+		BindAddress:         ":8080",
+		InternalBindAddress: ":8081",
+		LogLevel:            "info",
 	}
 }
 
 func parseFlags(args []string) (Config, error) {
 	cfg := DefaultConfig()
 	flags := flag.NewFlagSet("kube-oidc-discovery-proxy", flag.ContinueOnError)
-	flags.StringVar(&cfg.BindAddress, "bind-address", cfg.BindAddress, "address to listen on")
+	flags.StringVar(&cfg.BindAddress, "bind-address", cfg.BindAddress, "address to serve proxied documents on")
+	flags.StringVar(&cfg.InternalBindAddress, "internal-bind-address", cfg.InternalBindAddress, "address to serve /internal/* (health, readiness, metrics) on")
 	flags.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "which log level to output")
 	flags.Var(targets{routes: &cfg.Routes}, "target", "host=upstream route, repeatable")
 	if err := flags.Parse(args); err != nil {
