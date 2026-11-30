@@ -5,22 +5,21 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
+	"slices"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// allowedPaths are the only request paths the proxy forwards. They expose the
+// allowedPaths are the only request paths the proxy serves. They expose the
 // OIDC discovery document and JWKS of an upstream Kubernetes apiserver so a
 // consumer can validate projected service account tokens minted by that cluster.
-var allowedPaths = map[string]bool{
-	"/.well-known/openid-configuration": true,
-	"/openid/v1/jwks":                   true,
+var allowedPaths = []string{
+	"/.well-known/openid-configuration",
+	"/openid/v1/jwks",
 }
 
-func newHandler(ctx context.Context, routes []route, log *slog.Logger) (http.Handler, error) {
+func newHandler(ctx context.Context, routes []route, transport http.RoundTripper, log *slog.Logger) (http.Handler, error) {
 	// Validate for duplicate hosts before doing any work.
 	seen := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
@@ -32,31 +31,15 @@ func newHandler(ctx context.Context, routes []route, log *slog.Logger) (http.Han
 
 	reg, upstreamUp := newRegistry()
 
-	// Collect allowed paths as a slice for the monitor.
-	paths := make([]string, 0, len(allowedPaths))
-	for p := range allowedPaths {
-		paths = append(paths, p)
-	}
-
-	proxies := make(map[string]*httputil.ReverseProxy, len(routes))
+	caches := make(map[string]*upstreamCache, len(routes))
 	for _, r := range routes {
-		target := &url.URL{Scheme: "https", Host: r.Upstream}
-		upstream := r.Upstream
 		// Pre-initialize gauge labels so they appear in /internal/metrics before the first poll.
-		for _, path := range paths {
-			upstreamUp.WithLabelValues(upstream, path).Set(0)
+		for _, path := range allowedPaths {
+			upstreamUp.WithLabelValues(r.Upstream, path).Set(0)
 		}
-		ct := newCachingTransport(http.DefaultTransport, log.With("upstream", upstream), upstreamUp)
-		ct.startMonitor(ctx, upstream, paths, monitorInterval)
-		rp := &httputil.ReverseProxy{
-			Rewrite: func(pr *httputil.ProxyRequest) {
-				pr.SetURL(target)
-				pr.Out.Host = upstream
-			},
-			Transport: ct,
-			ErrorLog:  slog.NewLogLogger(log.Handler(), slog.LevelError),
-		}
-		proxies[r.Host] = rp
+		c := newUpstreamCache(r.Upstream, transport, log.With("upstream", r.Upstream), upstreamUp)
+		go c.monitor(ctx, allowedPaths, monitorInterval)
+		caches[r.Host] = c
 		log.With("host", r.Host, "upstream", r.Upstream).Info("registered route")
 	}
 
@@ -70,19 +53,30 @@ func newHandler(ctx context.Context, routes []route, log *slog.Logger) (http.Han
 	mux.Handle("GET /internal/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if !allowedPaths[r.URL.Path] {
+		if !slices.Contains(allowedPaths, r.URL.Path) {
 			http.NotFound(w, r)
 			return
 		}
-		rp, ok := proxies[r.Host]
+		c, ok := caches[r.Host]
 		if !ok {
 			http.Error(w, "unknown host", http.StatusNotFound)
 			return
 		}
-		// The upstream is not derived from the request: rp is selected from a
-		// fixed, configured allowlist of hosts and forwards to a preconfigured
-		// upstream, so the request cannot redirect the proxy elsewhere.
-		rp.ServeHTTP(w, r) // #nosec G704 -- upstream is a fixed configured allowlist, not request-derived
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		// Responses are always served from the cache, which is filled by
+		// requests the proxy builds itself. Nothing from the client request
+		// besides the (allowlisted) host and path reaches the upstream.
+		e, err := c.get(r.URL.Path)
+		if err != nil {
+			log.With("host", r.Host, "path", r.URL.Path, "err", err).Debug("upstream unavailable")
+			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+			return
+		}
+		e.write(w)
 	})
 	return mux, nil
 }

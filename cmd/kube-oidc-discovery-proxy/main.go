@@ -33,7 +33,7 @@ func main() {
 }
 
 func run(ctx context.Context, cfg Config, log *slog.Logger) error {
-	handler, err := newHandler(ctx, cfg.Routes, log)
+	handler, err := newHandler(ctx, cfg.Routes, http.DefaultTransport, log)
 	if err != nil {
 		return err
 	}
