@@ -15,7 +15,7 @@ const proxyHost = "dev-fss.proxy.test"
 // internal handlers routing proxyHost to it.
 func newTestProxy(t *testing.T, h http.HandlerFunc) (public, internal http.Handler) {
 	t.Helper()
-	srv := httptest.NewTLSServer(h)
+	srv := httptest.NewTLSServer(apiserver(h))
 	t.Cleanup(srv.Close)
 	routes := []route{{Host: proxyHost, Upstream: srv.Listener.Addr().String()}}
 	public, internal, err := newHandlers(t.Context(), routes, srv.Client().Transport, discardLogger())

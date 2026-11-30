@@ -28,10 +28,22 @@ func newTestGauge() *prometheus.GaugeVec {
 // newTestUpstream starts a TLS upstream and returns a cache pointing at it.
 func newTestUpstream(t *testing.T, h http.HandlerFunc) (*httptest.Server, *upstreamCache) {
 	t.Helper()
-	srv := httptest.NewTLSServer(h)
+	srv := httptest.NewTLSServer(apiserver(h))
 	t.Cleanup(srv.Close)
 	c := newUpstreamCache(route{Host: "proxy.test", Upstream: srv.Listener.Addr().String()}, srv.Client().Transport, discardLogger(), newTestGauge())
 	return srv, c
+}
+
+// apiserver mimics the kube-apiserver's content negotiation: anything but the
+// path's media type (or a wildcard/absent Accept) gets 406.
+func apiserver(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a := r.Header.Get("Accept"); a != "" && a != "*/*" && a != mediaTypes[r.URL.Path] {
+			http.Error(w, "406: Not Acceptable", http.StatusNotAcceptable)
+			return
+		}
+		h(w, r)
+	}
 }
 
 func mustGet(t *testing.T, c *upstreamCache, path string) *cachedResponse {
@@ -97,7 +109,9 @@ func TestUpstreamCacheFetchesCanonicalRequest(t *testing.T) {
 
 func TestUpstreamCacheSingleflightCollapsesConcurrentFetches(t *testing.T) {
 	var hits atomic.Int32
-	entered := make(chan struct{})
+	// Buffered so extra (non-collapsed) hits fail the assertion instead of
+	// blocking the handler forever.
+	entered := make(chan struct{}, 10)
 	release := make(chan struct{})
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
@@ -109,7 +123,11 @@ func TestUpstreamCacheSingleflightCollapsesConcurrentFetches(t *testing.T) {
 	var wg sync.WaitGroup
 	// First caller triggers the fetch and blocks in the handler.
 	wg.Go(func() { _, _ = c.get(jwksPath) })
-	<-entered // upstream request is now in flight
+	select {
+	case <-entered: // upstream request is now in flight
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request never reached the handler")
+	}
 
 	// Additional callers arrive while the fetch is in flight; they must join the
 	// in-flight singleflight call rather than issue new upstream requests.

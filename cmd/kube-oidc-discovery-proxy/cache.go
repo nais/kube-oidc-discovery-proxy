@@ -150,7 +150,7 @@ func (c *upstreamCache) fetch(ctx context.Context, path string) (*cachedResponse
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", mediaTypes[path])
 
 	resp, err := c.transport.RoundTrip(req)
 	if err != nil {
@@ -202,7 +202,7 @@ func (c *upstreamCache) monitor(ctx context.Context, paths []string, interval ti
 				return
 			}
 			if _, err := c.refresh(ctx, path); err != nil {
-				c.log.With("path", path, "err", err).Debug("monitor refresh failed")
+				c.log.With("path", path, "err", err).Warn("upstream refresh failed")
 			}
 		}
 	}

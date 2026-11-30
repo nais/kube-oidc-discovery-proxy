@@ -12,6 +12,13 @@ const (
 	jwksPath      = "/openid/v1/jwks"
 )
 
+// mediaTypes is the media type the apiserver serves for each path. It answers
+// any other Accept header with 406 Not Acceptable.
+var mediaTypes = map[string]string{
+	discoveryPath: "application/json",
+	jwksPath:      "application/jwk-set+json",
+}
+
 // prepareDocument checks that body is a plausible document for path and
 // returns the bytes to cache. A cached entry outlives upstream outages, so
 // anything malformed (an HTML error page, a truncated body, ...) must never be
