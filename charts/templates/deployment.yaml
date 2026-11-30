@@ -5,7 +5,9 @@ metadata:
   labels:
     {{- include "kube-oidc-discovery-proxy.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "kube-oidc-discovery-proxy.selectorLabels" . | nindent 6 }}
@@ -36,6 +38,8 @@ spec:
           args:
             - --bind-address
             - :8080
+            - --internal-bind-address
+            - :8081
           {{- range .Values.upstreams }}
             - --target
             - {{ printf "%s=%s" (include "kube-oidc-discovery-proxy.ingressHost" (dict "upstream" . "domain" $.Values.ingressDomain)) . }}
@@ -43,14 +47,16 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: internal
+              containerPort: 8081
           livenessProbe:
             httpGet:
               path: /internal/healthz
-              port: http
+              port: internal
           readinessProbe:
             httpGet:
-              path: /internal/healthz
-              port: http
+              path: /internal/readyz
+              port: internal
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       {{- with .Values.nodeSelector }}

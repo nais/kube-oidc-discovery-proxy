@@ -11,7 +11,7 @@ spec:
     - app
   podMetricsEndpoints:
     - interval: 1m
-      port: http
+      port: internal
       path: /internal/metrics
       scrapeTimeout: 10s
   namespaceSelector:

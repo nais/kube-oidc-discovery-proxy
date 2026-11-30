@@ -53,4 +53,4 @@ spec:
               app.kubernetes.io/name: alloy
       ports:
         - protocol: TCP
-          port: http
+          port: internal

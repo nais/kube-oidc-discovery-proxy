@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,231 +17,234 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
+const testJWKS = `{"keys":[{"kid":"a"}]}`
+
 func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 func newTestGauge() *prometheus.GaugeVec {
 	return prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "test_upstream_up"}, []string{"upstream", "path"})
 }
 
-// roundTrip drives the transport the way ReverseProxy would: it issues a GET to
-// the upstream and returns the buffered body and response.
-func roundTrip(t *testing.T, tr http.RoundTripper, target, path string) (*http.Response, string) {
+// newTestUpstream starts a TLS upstream and returns a cache pointing at it.
+func newTestUpstream(t *testing.T, h http.HandlerFunc) (*httptest.Server, *upstreamCache) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, "https://"+target+path, nil)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
-	resp, err := tr.RoundTrip(req)
-	if err != nil {
-		t.Fatalf("round trip: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	return resp, string(body)
+	srv := httptest.NewTLSServer(h)
+	t.Cleanup(srv.Close)
+	c := newUpstreamCache(route{Host: "proxy.test", Upstream: srv.Listener.Addr().String()}, srv.Client().Transport, discardLogger(), newTestGauge())
+	return srv, c
 }
 
-func TestCachingTransportServesFromCache(t *testing.T) {
-	var hits int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt32(&hits, 1)
+func mustGet(t *testing.T, c *upstreamCache, path string) *cachedResponse {
+	t.Helper()
+	e, err := c.get(path)
+	if err != nil {
+		t.Fatalf("get %s: %v", path, err)
+	}
+	return e
+}
+
+func TestUpstreamCacheServesFromCache(t *testing.T) {
+	var hits atomic.Int32
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "max-age=300")
-		_, _ = io.WriteString(w, `{"issuer":"x"}`)
-	}))
-	defer srv.Close()
-
-	tr := newCachingTransport(srv.Client().Transport, discardLogger(), newTestGauge())
-	addr := srv.Listener.Addr().String()
+		_, _ = io.WriteString(w, testJWKS)
+	})
 
 	for range 3 {
-		resp, body := roundTrip(t, tr, addr, "/openid/v1/jwks")
-		if body != `{"issuer":"x"}` {
-			t.Fatalf("unexpected body %q", body)
+		e := mustGet(t, c, jwksPath)
+		if string(e.body) != testJWKS {
+			t.Fatalf("unexpected body %q", e.body)
 		}
-		if got := resp.Header.Get("Cache-Control"); got != "max-age=300" {
+		if got := e.header.Get("Cache-Control"); got != "max-age=300" {
 			t.Fatalf("upstream header not passed through: %q", got)
 		}
 	}
-	if got := atomic.LoadInt32(&hits); got != 1 {
+	if got := hits.Load(); got != 1 {
 		t.Fatalf("expected 1 upstream hit, got %d", got)
 	}
 }
 
-func TestCachingTransportSingleflightCollapsesConcurrentRefresh(t *testing.T) {
-	var hits int32
+func TestUpstreamCacheDropsNonAllowlistedHeaders(t *testing.T) {
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Audit-Id", "internal")
+		w.Header().Set("X-Kubernetes-Pf-Flowschema-Uid", "internal")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, testJWKS)
+	})
+
+	e := mustGet(t, c, jwksPath)
+	for k := range e.header {
+		if k != "Content-Type" && k != "Cache-Control" {
+			t.Errorf("unexpected header %q cached", k)
+		}
+	}
+}
+
+func TestUpstreamCacheFetchesCanonicalRequest(t *testing.T) {
+	var got *http.Request
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		got = r.Clone(context.Background())
+		_, _ = io.WriteString(w, testJWKS)
+	})
+
+	mustGet(t, c, jwksPath)
+	if got.Method != http.MethodGet || got.URL.Path != jwksPath || got.URL.RawQuery != "" || got.ContentLength != 0 {
+		t.Fatalf("non-canonical upstream request: %s %s?%s len=%d", got.Method, got.URL.Path, got.URL.RawQuery, got.ContentLength)
+	}
+}
+
+func TestUpstreamCacheSingleflightCollapsesConcurrentFetches(t *testing.T) {
+	var hits atomic.Int32
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt32(&hits, 1)
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
 		entered <- struct{}{}
 		<-release
-		_, _ = io.WriteString(w, "ok")
-	}))
-	defer srv.Close()
-
-	tr := newCachingTransport(srv.Client().Transport, discardLogger(), newTestGauge())
-	addr := srv.Listener.Addr().String()
+		_, _ = io.WriteString(w, testJWKS)
+	})
 
 	var wg sync.WaitGroup
 	// First caller triggers the fetch and blocks in the handler.
-	wg.Go(func() { roundTrip(t, tr, addr, "/openid/v1/jwks") })
+	wg.Go(func() { _, _ = c.get(jwksPath) })
 	<-entered // upstream request is now in flight
 
 	// Additional callers arrive while the fetch is in flight; they must join the
 	// in-flight singleflight call rather than issue new upstream requests.
 	for range 5 {
-		wg.Go(func() { roundTrip(t, tr, addr, "/openid/v1/jwks") })
+		wg.Go(func() { _, _ = c.get(jwksPath) })
 	}
 	time.Sleep(20 * time.Millisecond) // let late callers register on the group
 	close(release)
 	wg.Wait()
 
-	if got := atomic.LoadInt32(&hits); got != 1 {
+	if got := hits.Load(); got != 1 {
 		t.Fatalf("expected singleflight to collapse to 1 upstream hit, got %d", got)
 	}
 }
 
-func TestCachingTransportServesCachedResponseWhenUpstreamIsUnavailable(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "fresh")
-	}))
-	addr := srv.Listener.Addr().String()
-
-	tr := newCachingTransport(srv.Client().Transport, discardLogger(), newTestGauge())
-
-	_, body := roundTrip(t, tr, addr, "/openid/v1/jwks") // primes the cache
-	if body != "fresh" {
-		t.Fatalf("unexpected body %q", body)
-	}
+func TestUpstreamCacheKeepsStaleWhenUpstreamIsUnavailable(t *testing.T) {
+	srv, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"keys":[{"kid":"fresh"}]}`)
+	})
+	mustGet(t, c, jwksPath) // primes the cache
 
 	srv.Close() // upstream now unreachable
 
-	_, body = roundTrip(t, tr, addr, "/openid/v1/jwks")
-	if body != "fresh" {
-		t.Fatalf("expected stale body, got %q", body)
+	e, err := c.refresh(t.Context(), jwksPath)
+	if err != nil {
+		t.Fatalf("refresh: expected stale response, got error %v", err)
+	}
+	if string(e.body) != `{"keys":[{"kid":"fresh"}]}` {
+		t.Fatalf("expected stale body, got %q", e.body)
+	}
+	if e := mustGet(t, c, jwksPath); string(e.body) != `{"keys":[{"kid":"fresh"}]}` {
+		t.Fatalf("expected stale body, got %q", e.body)
 	}
 }
 
-func TestCachingTransportDoesNotCacheNon200(t *testing.T) {
-	var hits int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt32(&hits, 1)
+func TestUpstreamCacheDoesNotCacheNon200(t *testing.T) {
+	var hits atomic.Int32
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
 		http.Error(w, "nope", http.StatusInternalServerError)
-	}))
-	defer srv.Close()
+	})
 
-	tr := newCachingTransport(srv.Client().Transport, discardLogger(), newTestGauge())
-	addr := srv.Listener.Addr().String()
+	c.backoff = 0
 
-	resp, _ := roundTrip(t, tr, addr, "/openid/v1/jwks")
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("expected 500 passthrough, got %d", resp.StatusCode)
+	if _, err := c.get(jwksPath); err == nil {
+		t.Fatal("expected error for non-200 upstream")
 	}
-	roundTrip(t, tr, addr, "/openid/v1/jwks")
-	if got := atomic.LoadInt32(&hits); got != 2 {
+	if _, err := c.get(jwksPath); err == nil {
+		t.Fatal("expected error for non-200 upstream")
+	}
+	if got := hits.Load(); got != 2 {
 		t.Fatalf("non-200 must not be cached: expected 2 hits, got %d", got)
 	}
 }
 
-// TestMonitorForcesSecondUpstreamHitAfterTicker verifies that the monitor
-// issues a second upstream request after the ticker fires, even with no client
-// traffic and an unexpired cache entry.
-func TestMonitorForcesSecondUpstreamHitAfterTicker(t *testing.T) {
-	var hits int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt32(&hits, 1)
-		_, _ = io.WriteString(w, `{"issuer":"x"}`)
-	}))
-	defer srv.Close()
-
-	g := newTestGauge()
-	tr := newCachingTransport(srv.Client().Transport, discardLogger(), g)
-	addr := srv.Listener.Addr().String()
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	// Use a very short interval so the ticker fires quickly.
-	interval := 20 * time.Millisecond
-	go tr.runMonitor(ctx, addr, []string{"/openid/v1/jwks"}, interval)
-
-	// Wait for at least 2 upstream hits (immediate poll + at least one ticker tick).
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if atomic.LoadInt32(&hits) >= 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+func TestUpstreamCacheGauge(t *testing.T) {
+	status := atomic.Int32{}
+	status.Store(http.StatusOK)
+	srv, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+		_, _ = io.WriteString(w, testJWKS)
+	})
+	gauge := func() float64 {
+		return testutil.ToFloat64(c.upstreamUp.WithLabelValues(c.upstream, jwksPath))
 	}
 
-	if got := atomic.LoadInt32(&hits); got < 2 {
-		t.Fatalf("expected ≥2 upstream hits from monitor ticks, got %d", got)
+	mustGet(t, c, jwksPath)
+	if v := gauge(); v != 1 {
+		t.Errorf("expected gauge 1 after 200, got %v", v)
 	}
 
-	// Gauge must show 1 (success).
-	if v := testutil.ToFloat64(g.WithLabelValues(addr, "/openid/v1/jwks")); v != 1 {
-		t.Errorf("expected gauge 1, got %v", v)
+	status.Store(http.StatusInternalServerError)
+	_, _ = c.refresh(t.Context(), jwksPath)
+	if v := gauge(); v != 0 {
+		t.Errorf("expected gauge 0 after non-200, got %v", v)
+	}
+
+	status.Store(http.StatusOK)
+	_, _ = c.refresh(t.Context(), jwksPath)
+	srv.Close()
+	_, _ = c.refresh(t.Context(), jwksPath)
+	if v := gauge(); v != 0 {
+		t.Errorf("expected gauge 0 after transport error, got %v", v)
 	}
 }
 
-func TestMonitorKeepsStaleCacheAfterRefreshFailure(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "cached")
-	}))
-	addr := srv.Listener.Addr().String()
-
-	tr := newCachingTransport(srv.Client().Transport, discardLogger(), newTestGauge())
-	_, body := roundTrip(t, tr, addr, "/openid/v1/jwks")
-	if body != "cached" {
-		t.Fatalf("unexpected body %q", body)
+// waitFor polls cond until it is true or the deadline passes.
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	t.Fatal("condition not met before deadline")
+}
 
-	srv.Close()
-	tr.forceRefresh(t.Context(), addr, "/openid/v1/jwks")
+// TestMonitorRefreshesAfterTicker verifies that the monitor polls immediately
+// and again after the ticker fires, even with no client traffic and a cached
+// entry.
+func TestMonitorRefreshesAfterTicker(t *testing.T) {
+	var hits atomic.Int32
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, testJWKS)
+	})
 
-	_, body = roundTrip(t, tr, addr, "/openid/v1/jwks")
-	if body != "cached" {
-		t.Fatalf("expected stale body after monitor failure, got %q", body)
+	go c.monitor(t.Context(), []string{jwksPath}, 20*time.Millisecond)
+
+	waitFor(t, func() bool { return hits.Load() >= 2 })
+	if v := testutil.ToFloat64(c.upstreamUp.WithLabelValues(c.upstream, jwksPath)); v != 1 {
+		t.Errorf("expected gauge 1, got %v", v)
 	}
 }
 
 // TestMonitorStopsOnContextCancellation verifies that after ctx is cancelled,
 // no further upstream hits occur.
 func TestMonitorStopsOnContextCancellation(t *testing.T) {
-	var hits int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt32(&hits, 1)
-		_, _ = io.WriteString(w, `{"issuer":"x"}`)
-	}))
-	defer srv.Close()
-
-	tr := newCachingTransport(srv.Client().Transport, discardLogger(), newTestGauge())
-	addr := srv.Listener.Addr().String()
+	var hits atomic.Int32
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, testJWKS)
+	})
 
 	ctx, cancel := context.WithCancel(t.Context())
-
-	// Short interval so we can confirm the monitor is running before cancelling.
 	interval := 20 * time.Millisecond
 	done := make(chan struct{})
 	go func() {
-		tr.runMonitor(ctx, addr, []string{"/openid/v1/jwks"}, interval)
+		c.monitor(ctx, []string{jwksPath}, interval)
 		close(done)
 	}()
 
-	// Wait for at least one hit to confirm the monitor started.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if atomic.LoadInt32(&hits) >= 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if atomic.LoadInt32(&hits) == 0 {
-		t.Fatal("monitor never fired")
-	}
+	waitFor(t, func() bool { return hits.Load() >= 1 })
 
 	cancel()
 	select {
@@ -248,10 +253,61 @@ func TestMonitorStopsOnContextCancellation(t *testing.T) {
 		t.Fatal("monitor goroutine did not stop after context cancellation")
 	}
 
-	// No more hits after cancel.
-	hitsBefore := atomic.LoadInt32(&hits)
+	hitsBefore := hits.Load()
 	time.Sleep(3 * interval)
-	if after := atomic.LoadInt32(&hits); after > hitsBefore {
+	if after := hits.Load(); after > hitsBefore {
 		t.Errorf("monitor continued hitting upstream after cancel: before=%d after=%d", hitsBefore, after)
+	}
+}
+
+func TestUpstreamCacheRejectsInvalidBodies(t *testing.T) {
+	var body atomic.Value
+	body.Store(testJWKS)
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body.Load().(string))
+	})
+	mustGet(t, c, jwksPath)
+
+	for name, b := range map[string]string{
+		"html":      "<html>captive portal</html>",
+		"truncated": `{"keys":[{"kid":"a"}`,
+		"oversized": `{"keys":[{"kid":"` + strings.Repeat("a", maxBodyBytes) + `"}]}`,
+	} {
+		body.Store(b)
+		e, err := c.refresh(t.Context(), jwksPath)
+		if err != nil || string(e.body) != testJWKS {
+			t.Errorf("%s: expected last good body to be kept, got %v %.40q", name, err, e)
+		}
+	}
+}
+
+func TestUpstreamCacheBacksOffAfterFailure(t *testing.T) {
+	var hits atomic.Int32
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		http.Error(w, "nope", http.StatusInternalServerError)
+	})
+	c.backoff = 50 * time.Millisecond
+
+	for range 5 {
+		_, _ = c.get(jwksPath)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream hit within backoff, got %d", got)
+	}
+	if _, err := c.get(jwksPath); !errors.Is(err, errRecentFailure) {
+		t.Fatalf("expected errRecentFailure, got %v", err)
+	}
+
+	time.Sleep(c.backoff)
+	_, _ = c.get(jwksPath)
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("expected retry after backoff, got %d hits", got)
+	}
+
+	// The monitor is not subject to the backoff.
+	_, _ = c.refresh(t.Context(), jwksPath)
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("expected monitor refresh to bypass backoff, got %d hits", got)
 	}
 }
