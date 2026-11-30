@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -46,6 +47,12 @@ func newHandlers(ctx context.Context, routes []route, transport http.RoundTrippe
 	return publicHandler(caches, log), internalHandler(caches, reg), nil
 }
 
+func sanitizeForLog(s string) string {
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, "\r", "")
+	return s
+}
+
 func publicHandler(caches map[string]*upstreamCache, log *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !slices.Contains(allowedPaths, r.URL.Path) {
@@ -67,7 +74,7 @@ func publicHandler(caches map[string]*upstreamCache, log *slog.Logger) http.Hand
 		// besides the (allowlisted) host and path reaches the upstream.
 		e, err := c.get(r.URL.Path)
 		if err != nil {
-			log.With("host", r.Host, "path", r.URL.Path, "err", err).Debug("upstream unavailable")
+			log.With("host", sanitizeForLog(r.Host), "path", sanitizeForLog(r.URL.Path), "err", err).Debug("upstream unavailable")
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 			return
 		}
