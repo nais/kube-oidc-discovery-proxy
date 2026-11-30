@@ -34,12 +34,8 @@ func newHandlers(ctx context.Context, routes []route, transport http.RoundTrippe
 
 	caches := make(map[string]*upstreamCache, len(routes))
 	for _, r := range routes {
-		// Pre-initialize gauge labels so they appear in /internal/metrics before the first poll.
-		for _, path := range allowedPaths {
-			upstreamUp.WithLabelValues(r.Upstream, path).Set(0)
-		}
 		c := newUpstreamCache(r, transport, log.With("upstream", r.Upstream), upstreamUp)
-		go c.monitor(ctx, allowedPaths, monitorInterval)
+		go c.monitor(ctx, allowedPaths, monitorInterval, retryInterval)
 		caches[r.Host] = c
 		log.With("host", r.Host, "upstream", r.Upstream).Info("registered route")
 	}
@@ -69,13 +65,13 @@ func publicHandler(caches map[string]*upstreamCache, log *slog.Logger) http.Hand
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		// Responses are always served from the cache, which is filled by
-		// requests the proxy builds itself. Nothing from the client request
-		// besides the (allowlisted) host and path reaches the upstream.
-		e, err := c.get(r.URL.Path)
-		if err != nil {
-			log.With("host", sanitizeForLog(r.Host), "path", sanitizeForLog(r.URL.Path), "err", err).Debug("upstream unavailable")
-			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+		// Responses are only ever served from the cache, which the monitor
+		// fills with requests the proxy builds itself. Client requests never
+		// reach the upstream.
+		e := c.cached(r.URL.Path)
+		if e == nil {
+			log.With("host", sanitizeForLog(r.Host), "path", sanitizeForLog(r.URL.Path)).Debug("not cached yet")
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		e.write(w)

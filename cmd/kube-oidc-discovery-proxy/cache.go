@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,12 +9,10 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -23,17 +20,13 @@ const (
 	maxBodyBytes = 1 << 20 // 1 MiB
 	// fetchTimeout bounds a single upstream request.
 	fetchTimeout = 10 * time.Second
-	// monitorInterval is the cadence at which the background monitor refreshes
-	// cached upstream responses.
+	// monitorInterval is the cadence at which the monitor refreshes cached
+	// upstream responses.
 	monitorInterval = time.Minute
-	// failureBackoff is how long a failed fetch for an uncached path is
-	// remembered. Client requests in that window get an immediate error instead
-	// of reaching the upstream, so internet traffic cannot hammer an unhealthy
-	// apiserver.
-	failureBackoff = 5 * time.Second
+	// retryInterval is the faster cadence used while any path has nothing
+	// cached yet, so a pod becomes ready soon after the upstream recovers.
+	retryInterval = 5 * time.Second
 )
-
-var errRecentFailure = errors.New("upstream fetch failed recently")
 
 // passthroughHeaders are the only upstream response headers served to
 // clients. Everything else (audit IDs, flow-control UIDs, ...) is internal to
@@ -60,83 +53,82 @@ func (e *cachedResponse) write(w http.ResponseWriter) {
 }
 
 // upstreamCache holds the last successful response for each path of one
-// upstream apiserver. Upstream requests are always built by the proxy itself,
-// never derived from a client request, so clients cannot influence what gets
-// fetched or cached. singleflight collapses concurrent fetches of the same path.
+// upstream apiserver. Only the monitor fetches from upstream; client requests
+// read from the cache and never cause an upstream request.
 type upstreamCache struct {
 	upstream   string
 	publicHost string
 	transport  http.RoundTripper
 	log        *slog.Logger
 	upstreamUp *prometheus.GaugeVec
-	backoff    time.Duration
 
-	sf       singleflight.Group
-	mu       sync.RWMutex
-	entries  map[string]*cachedResponse
-	failedAt map[string]time.Time
+	mu      sync.RWMutex
+	entries map[string]*cachedResponse
 }
 
 func newUpstreamCache(r route, transport http.RoundTripper, log *slog.Logger, upstreamUp *prometheus.GaugeVec) *upstreamCache {
+	// Pre-initialize gauge labels so they appear in /internal/metrics before
+	// the first refresh.
+	for _, path := range allowedPaths {
+		upstreamUp.WithLabelValues(r.Upstream, path).Set(0)
+	}
 	return &upstreamCache{
 		upstream:   r.Upstream,
 		publicHost: r.Host,
 		transport:  transport,
 		log:        log,
 		upstreamUp: upstreamUp,
-		backoff:    failureBackoff,
 		entries:    make(map[string]*cachedResponse),
-		failedAt:   make(map[string]time.Time),
 	}
 }
 
-// get returns the cached response for path, fetching it from upstream if
-// nothing is cached yet and no fetch failed recently. The fetch is detached
-// from any client request so a cancelled client cannot abort a fetch shared
-// via singleflight.
-func (c *upstreamCache) get(path string) (*cachedResponse, error) {
+// cached returns the last successful response for path, or nil.
+func (c *upstreamCache) cached(path string) *cachedResponse {
 	c.mu.RLock()
-	e, failedAt := c.entries[path], c.failedAt[path]
-	c.mu.RUnlock()
-	if e != nil {
-		return e, nil
+	defer c.mu.RUnlock()
+	return c.entries[path]
+}
+
+// monitor is the only caller of refresh. It refreshes every path immediately,
+// then every interval, or every retry while any path has nothing cached yet.
+// It returns when ctx is cancelled.
+func (c *upstreamCache) monitor(ctx context.Context, paths []string, interval, retry time.Duration) {
+	for {
+		wait := interval
+		for _, path := range paths {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := c.refresh(ctx, path); err != nil {
+				c.log.With("path", path, "err", err).Warn("upstream refresh failed")
+			}
+			if c.cached(path) == nil {
+				wait = retry
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
-	if time.Since(failedAt) < c.backoff {
-		return nil, errRecentFailure
-	}
-	return c.refresh(context.Background(), path)
 }
 
 // refresh fetches path from upstream and caches the result on success. On
-// failure the previous entry, if any, is kept and returned so token validation
-// keeps working through upstream outages.
-func (c *upstreamCache) refresh(ctx context.Context, path string) (*cachedResponse, error) {
-	v, err, _ := c.sf.Do(path, func() (any, error) {
-		e, err := c.fetch(ctx, path)
-		if err != nil {
-			c.upstreamUp.WithLabelValues(c.upstream, path).Set(0)
-			if stale := c.cached(path); stale != nil {
-				safePath := strings.ReplaceAll(path, "\n", "")
-				safePath = strings.ReplaceAll(safePath, "\r", "")
-				c.log.With("path", safePath, "err", err).Warn("upstream fetch failed, keeping cached response")
-				return stale, nil
-			}
-			c.mu.Lock()
-			c.failedAt[path] = time.Now()
-			c.mu.Unlock()
-			return nil, err
-		}
-		c.upstreamUp.WithLabelValues(c.upstream, path).Set(1)
-		c.mu.Lock()
-		c.entries[path] = e
-		delete(c.failedAt, path)
-		c.mu.Unlock()
-		return e, nil
-	})
+// failure the previous entry, if any, is kept so token validation keeps
+// working through upstream outages.
+func (c *upstreamCache) refresh(ctx context.Context, path string) error {
+	e, err := c.fetch(ctx, path)
 	if err != nil {
-		return nil, err
+		c.upstreamUp.WithLabelValues(c.upstream, path).Set(0)
+		return err
 	}
-	return v.(*cachedResponse), nil
+	c.upstreamUp.WithLabelValues(c.upstream, path).Set(1)
+	c.mu.Lock()
+	c.entries[path] = e
+	c.mu.Unlock()
+	return nil
 }
 
 // fetch performs a canonical GET for path against the upstream and buffers the
@@ -184,38 +176,4 @@ func (c *upstreamCache) fetch(ctx context.Context, path string) (*cachedResponse
 	}
 
 	return &cachedResponse{header: header, body: body}, nil
-}
-
-func (c *upstreamCache) cached(path string) *cachedResponse {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.entries[path]
-}
-
-// monitor refreshes every path immediately and then every interval, keeping
-// the cache and the upstream_up gauge current without client traffic. It
-// returns when ctx is cancelled.
-func (c *upstreamCache) monitor(ctx context.Context, paths []string, interval time.Duration) {
-	poll := func() {
-		for _, path := range paths {
-			if ctx.Err() != nil {
-				return
-			}
-			if _, err := c.refresh(ctx, path); err != nil {
-				c.log.With("path", path, "err", err).Warn("upstream refresh failed")
-			}
-		}
-	}
-
-	poll()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			poll()
-		}
-	}
 }
