@@ -36,7 +36,7 @@ func prepareDocument(path string, body []byte, publicHost string) ([]byte, error
 		}
 		return body, nil
 	default:
-		return nil, fmt.Errorf("no handling for path %q", path)
+		return nil, errors.New("no handling for requested path")
 	}
 }
 
