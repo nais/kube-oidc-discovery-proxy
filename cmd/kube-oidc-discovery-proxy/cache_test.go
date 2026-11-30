@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -151,10 +152,12 @@ func TestUpstreamCacheDoesNotCacheNon200(t *testing.T) {
 		http.Error(w, "nope", http.StatusInternalServerError)
 	})
 
+	c.backoff = 0
+
 	if _, err := c.get(jwksPath); err == nil {
 		t.Fatal("expected error for non-200 upstream")
 	}
-	if _, err := c.refresh(t.Context(), jwksPath); err == nil {
+	if _, err := c.get(jwksPath); err == nil {
 		t.Fatal("expected error for non-200 upstream")
 	}
 	if got := hits.Load(); got != 2 {
@@ -275,5 +278,36 @@ func TestUpstreamCacheRejectsInvalidBodies(t *testing.T) {
 		if err != nil || string(e.body) != testJWKS {
 			t.Errorf("%s: expected last good body to be kept, got %v %.40q", name, err, e)
 		}
+	}
+}
+
+func TestUpstreamCacheBacksOffAfterFailure(t *testing.T) {
+	var hits atomic.Int32
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		http.Error(w, "nope", http.StatusInternalServerError)
+	})
+	c.backoff = 50 * time.Millisecond
+
+	for range 5 {
+		_, _ = c.get(jwksPath)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream hit within backoff, got %d", got)
+	}
+	if _, err := c.get(jwksPath); !errors.Is(err, errRecentFailure) {
+		t.Fatalf("expected errRecentFailure, got %v", err)
+	}
+
+	time.Sleep(c.backoff)
+	_, _ = c.get(jwksPath)
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("expected retry after backoff, got %d hits", got)
+	}
+
+	// The monitor is not subject to the backoff.
+	_, _ = c.refresh(t.Context(), jwksPath)
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("expected monitor refresh to bypass backoff, got %d hits", got)
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,7 +25,14 @@ const (
 	// monitorInterval is the cadence at which the background monitor refreshes
 	// cached upstream responses.
 	monitorInterval = time.Minute
+	// failureBackoff is how long a failed fetch for an uncached path is
+	// remembered. Client requests in that window get an immediate error instead
+	// of reaching the upstream, so internet traffic cannot hammer an unhealthy
+	// apiserver.
+	failureBackoff = 5 * time.Second
 )
+
+var errRecentFailure = errors.New("upstream fetch failed recently")
 
 // passthroughHeaders are the only upstream response headers served to
 // clients. Everything else (audit IDs, flow-control UIDs, ...) is internal to
@@ -59,10 +67,12 @@ type upstreamCache struct {
 	transport  http.RoundTripper
 	log        *slog.Logger
 	upstreamUp *prometheus.GaugeVec
+	backoff    time.Duration
 
-	sf      singleflight.Group
-	mu      sync.RWMutex
-	entries map[string]*cachedResponse
+	sf       singleflight.Group
+	mu       sync.RWMutex
+	entries  map[string]*cachedResponse
+	failedAt map[string]time.Time
 }
 
 func newUpstreamCache(upstream string, transport http.RoundTripper, log *slog.Logger, upstreamUp *prometheus.GaugeVec) *upstreamCache {
@@ -71,16 +81,25 @@ func newUpstreamCache(upstream string, transport http.RoundTripper, log *slog.Lo
 		transport:  transport,
 		log:        log,
 		upstreamUp: upstreamUp,
+		backoff:    failureBackoff,
 		entries:    make(map[string]*cachedResponse),
+		failedAt:   make(map[string]time.Time),
 	}
 }
 
 // get returns the cached response for path, fetching it from upstream if
-// nothing is cached yet. The fetch is detached from any client request so a
-// cancelled client cannot abort a fetch shared via singleflight.
+// nothing is cached yet and no fetch failed recently. The fetch is detached
+// from any client request so a cancelled client cannot abort a fetch shared
+// via singleflight.
 func (c *upstreamCache) get(path string) (*cachedResponse, error) {
-	if e := c.cached(path); e != nil {
+	c.mu.RLock()
+	e, failedAt := c.entries[path], c.failedAt[path]
+	c.mu.RUnlock()
+	if e != nil {
 		return e, nil
+	}
+	if time.Since(failedAt) < c.backoff {
+		return nil, errRecentFailure
 	}
 	return c.refresh(context.Background(), path)
 }
@@ -97,11 +116,15 @@ func (c *upstreamCache) refresh(ctx context.Context, path string) (*cachedRespon
 				c.log.With("path", path, "err", err).Warn("upstream fetch failed, keeping cached response")
 				return stale, nil
 			}
+			c.mu.Lock()
+			c.failedAt[path] = time.Now()
+			c.mu.Unlock()
 			return nil, err
 		}
 		c.upstreamUp.WithLabelValues(c.upstream, path).Set(1)
 		c.mu.Lock()
 		c.entries[path] = e
+		delete(c.failedAt, path)
 		c.mu.Unlock()
 		return e, nil
 	})
