@@ -91,17 +91,25 @@ func (c *upstreamCache) cached(path string) *cachedResponse {
 
 // monitor is the only caller of refresh. It refreshes every path immediately,
 // then every interval, or every retry while any path has nothing cached yet.
-// It returns when ctx is cancelled.
+// It logs every failure, and a success only when it follows a failure or is
+// the first one, so recovery is visible without logging every refresh. It
+// returns when ctx is cancelled.
 func (c *upstreamCache) monitor(ctx context.Context, paths []string, interval, retry time.Duration) {
+	healthy := make(map[string]bool, len(paths))
 	for {
 		wait := interval
 		for _, path := range paths {
 			if ctx.Err() != nil {
 				return
 			}
-			if err := c.refresh(ctx, path); err != nil {
+			err := c.refresh(ctx, path)
+			switch {
+			case err != nil:
 				c.log.With("path", path, "err", err).Warn("upstream refresh failed")
+			case !healthy[path]:
+				c.log.With("path", path).Info("upstream refresh succeeded")
 			}
+			healthy[path] = err == nil
 			if c.cached(path) == nil {
 				wait = retry
 			}
