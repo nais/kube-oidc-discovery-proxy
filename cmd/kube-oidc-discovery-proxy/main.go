@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -22,7 +23,7 @@ func main() {
 	}
 
 	log := newLogger(cfg.LogLevel)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := run(ctx, cfg, log); err != nil {
@@ -41,6 +42,11 @@ func run(ctx context.Context, cfg Config, log *slog.Logger) error {
 		Addr:              cfg.BindAddress,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		// Must exceed fetchTimeout so a cold-cache upstream fetch can complete.
+		WriteTimeout:   2 * fetchTimeout,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
 	}
 
 	// Shutdown runs only after ctx is cancelled, so its timeout must derive from
