@@ -14,10 +14,7 @@ import (
 // allowedPaths are the only request paths the proxy serves. They expose the
 // OIDC discovery document and JWKS of an upstream Kubernetes apiserver so a
 // consumer can validate projected service account tokens minted by that cluster.
-var allowedPaths = []string{
-	"/.well-known/openid-configuration",
-	"/openid/v1/jwks",
-}
+var allowedPaths = []string{discoveryPath, jwksPath}
 
 func newHandler(ctx context.Context, routes []route, transport http.RoundTripper, log *slog.Logger) (http.Handler, error) {
 	// Validate for duplicate hosts before doing any work.

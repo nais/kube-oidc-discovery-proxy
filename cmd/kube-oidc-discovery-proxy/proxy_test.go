@@ -47,7 +47,7 @@ func TestHealthzAlways200(t *testing.T) {
 
 func TestProxyRejectsUnknownHostPathAndMethod(t *testing.T) {
 	h := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 
 	tests := []struct {
@@ -91,11 +91,11 @@ func TestProxyServesUpstreamResponse(t *testing.T) {
 	h := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/jwk-set+json")
 		w.Header().Set("Audit-Id", "internal")
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 
 	rec := do(h, http.MethodGet, proxyHost, jwksPath, nil)
-	if rec.Code != http.StatusOK || rec.Body.String() != `{"keys":[]}` {
+	if rec.Code != http.StatusOK || rec.Body.String() != testJWKS {
 		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
 	}
 	if got := rec.Header().Get("Content-Type"); got != "application/jwk-set+json" {
@@ -117,7 +117,7 @@ func TestProxyDoesNotForwardClientRequest(t *testing.T) {
 		mu.Lock()
 		seen = append(seen, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("X-Evil")+string(b))
 		mu.Unlock()
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 
 	req := httptest.NewRequest(http.MethodHead, "http://"+proxyHost+jwksPath+"?evil=1", nil)
@@ -125,7 +125,7 @@ func TestProxyDoesNotForwardClientRequest(t *testing.T) {
 	h.ServeHTTP(httptest.NewRecorder(), req)
 
 	rec := do(h, http.MethodGet, proxyHost, jwksPath, nil)
-	if rec.Body.String() != `{"keys":[]}` {
+	if rec.Body.String() != testJWKS {
 		t.Fatalf("cache poisoned by HEAD: GET body %q", rec.Body.String())
 	}
 

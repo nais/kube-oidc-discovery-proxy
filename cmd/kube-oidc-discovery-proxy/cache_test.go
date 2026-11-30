@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,7 +16,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
-const jwksPath = "/openid/v1/jwks"
+const testJWKS = `{"keys":[{"kid":"a"}]}`
 
 func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
@@ -47,12 +48,12 @@ func TestUpstreamCacheServesFromCache(t *testing.T) {
 		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "max-age=300")
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 
 	for range 3 {
 		e := mustGet(t, c, jwksPath)
-		if string(e.body) != `{"keys":[]}` {
+		if string(e.body) != testJWKS {
 			t.Fatalf("unexpected body %q", e.body)
 		}
 		if got := e.header.Get("Cache-Control"); got != "max-age=300" {
@@ -69,7 +70,7 @@ func TestUpstreamCacheDropsNonAllowlistedHeaders(t *testing.T) {
 		w.Header().Set("Audit-Id", "internal")
 		w.Header().Set("X-Kubernetes-Pf-Flowschema-Uid", "internal")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 
 	e := mustGet(t, c, jwksPath)
@@ -84,7 +85,7 @@ func TestUpstreamCacheFetchesCanonicalRequest(t *testing.T) {
 	var got *http.Request
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		got = r.Clone(context.Background())
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 
 	mustGet(t, c, jwksPath)
@@ -101,7 +102,7 @@ func TestUpstreamCacheSingleflightCollapsesConcurrentFetches(t *testing.T) {
 		hits.Add(1)
 		entered <- struct{}{}
 		<-release
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 
 	var wg sync.WaitGroup
@@ -125,7 +126,7 @@ func TestUpstreamCacheSingleflightCollapsesConcurrentFetches(t *testing.T) {
 
 func TestUpstreamCacheKeepsStaleWhenUpstreamIsUnavailable(t *testing.T) {
 	srv, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"keys":["fresh"]}`)
+		_, _ = io.WriteString(w, `{"keys":[{"kid":"fresh"}]}`)
 	})
 	mustGet(t, c, jwksPath) // primes the cache
 
@@ -135,10 +136,10 @@ func TestUpstreamCacheKeepsStaleWhenUpstreamIsUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("refresh: expected stale response, got error %v", err)
 	}
-	if string(e.body) != `{"keys":["fresh"]}` {
+	if string(e.body) != `{"keys":[{"kid":"fresh"}]}` {
 		t.Fatalf("expected stale body, got %q", e.body)
 	}
-	if e := mustGet(t, c, jwksPath); string(e.body) != `{"keys":["fresh"]}` {
+	if e := mustGet(t, c, jwksPath); string(e.body) != `{"keys":[{"kid":"fresh"}]}` {
 		t.Fatalf("expected stale body, got %q", e.body)
 	}
 }
@@ -166,7 +167,7 @@ func TestUpstreamCacheGauge(t *testing.T) {
 	status.Store(http.StatusOK)
 	srv, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(int(status.Load()))
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 	gauge := func() float64 {
 		return testutil.ToFloat64(c.upstreamUp.WithLabelValues(c.upstream, jwksPath))
@@ -212,7 +213,7 @@ func TestMonitorRefreshesAfterTicker(t *testing.T) {
 	var hits atomic.Int32
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 
 	go c.monitor(t.Context(), []string{jwksPath}, 20*time.Millisecond)
@@ -229,7 +230,7 @@ func TestMonitorStopsOnContextCancellation(t *testing.T) {
 	var hits atomic.Int32
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
-		_, _ = io.WriteString(w, `{"keys":[]}`)
+		_, _ = io.WriteString(w, testJWKS)
 	})
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -253,5 +254,26 @@ func TestMonitorStopsOnContextCancellation(t *testing.T) {
 	time.Sleep(3 * interval)
 	if after := hits.Load(); after > hitsBefore {
 		t.Errorf("monitor continued hitting upstream after cancel: before=%d after=%d", hitsBefore, after)
+	}
+}
+
+func TestUpstreamCacheRejectsInvalidBodies(t *testing.T) {
+	var body atomic.Value
+	body.Store(testJWKS)
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body.Load().(string))
+	})
+	mustGet(t, c, jwksPath)
+
+	for name, b := range map[string]string{
+		"html":      "<html>captive portal</html>",
+		"truncated": `{"keys":[{"kid":"a"}`,
+		"oversized": `{"keys":[{"kid":"` + strings.Repeat("a", maxBodyBytes) + `"}]}`,
+	} {
+		body.Store(b)
+		e, err := c.refresh(t.Context(), jwksPath)
+		if err != nil || string(e.body) != testJWKS {
+			t.Errorf("%s: expected last good body to be kept, got %v %.40q", name, err, e)
+		}
 	}
 }

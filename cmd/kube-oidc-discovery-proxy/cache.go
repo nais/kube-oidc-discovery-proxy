@@ -47,8 +47,7 @@ func (e *cachedResponse) write(w http.ResponseWriter) {
 	h.Set("Content-Length", strconv.Itoa(len(e.body)))
 	h.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(e.body) // #nosec G705 -- upstream document from a fixed, configured host, served with nosniff
-
+	_, _ = w.Write(e.body) // #nosec G705 -- validated JSON from a fixed, configured upstream, served with nosniff
 }
 
 // upstreamCache holds the last successful response for each path of one
@@ -135,8 +134,16 @@ func (c *upstreamCache) fetch(ctx context.Context, path string) (*cachedResponse
 		return nil, fmt.Errorf("unexpected upstream status %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	// Read one byte past the limit so an oversized body is rejected rather
+	// than silently truncated.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxBodyBytes {
+		return nil, fmt.Errorf("upstream body exceeds %d bytes", maxBodyBytes)
+	}
+	if err := validateDocument(path, body); err != nil {
 		return nil, err
 	}
 
