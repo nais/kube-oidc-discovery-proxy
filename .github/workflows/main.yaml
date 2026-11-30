@@ -73,5 +73,6 @@ jobs:
           version: ${{ needs.build_and_push.outputs.version }}
           targets: |
             [
-              {"target":{"tenant":"nav", "kind":"management"} }
+              {"target":{"tenant":"nav", "kind":"management"} },
+              {"target":{"tenant":"ci-nais", "kind":"management"} }
             ]
