@@ -12,16 +12,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// allowedPaths are the only request paths the proxy serves. They expose the
-// OIDC discovery document and JWKS of an upstream Kubernetes apiserver so a
-// consumer can validate projected service account tokens minted by that cluster.
+// allowedPaths are the only paths served.
 var allowedPaths = []string{discoveryPath, jwksPath}
 
-// newHandlers returns the public handler serving the cached upstream
-// documents and the internal handler serving health, readiness and metrics.
-// They are meant for separate listeners so only the public one is exposed.
+// newHandlers returns the public handler and the internal handler (health,
+// readiness, metrics), meant for separate listeners.
 func newHandlers(ctx context.Context, routes []route, transport http.RoundTripper, log *slog.Logger) (public, internal http.Handler, err error) {
-	// Validate for duplicate hosts before doing any work.
 	seen := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
 		if _, dup := seen[r.Host]; dup {
@@ -65,9 +61,7 @@ func publicHandler(caches map[string]*upstreamCache, log *slog.Logger) http.Hand
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		// Responses are only ever served from the cache, which the monitor
-		// fills with requests the proxy builds itself. Client requests never
-		// reach the upstream.
+		// Serve from the cache only; client requests never reach the upstream.
 		e := c.cached(r.URL.Path)
 		if e == nil {
 			log.With("host", sanitizeForLog(r.Host), "path", sanitizeForLog(r.URL.Path)).Debug("not cached yet")
@@ -86,8 +80,7 @@ func internalHandler(caches map[string]*upstreamCache, reg *prometheus.Registry)
 		_, _ = fmt.Fprintln(w, "ok")
 	})
 
-	// Ready once every route has every path cached, so a pod never receives
-	// traffic it can only answer by fetching from the upstream.
+	// Ready once every path of every route is cached.
 	mux.HandleFunc("GET /internal/readyz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		for _, c := range caches {

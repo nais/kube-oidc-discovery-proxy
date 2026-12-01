@@ -8,9 +8,7 @@ import (
 	"strings"
 )
 
-// route maps an inbound request host to the upstream apiserver host it should
-// be proxied to. Each apiserver is exposed under its own predictable host so a
-// consumer can store one issuer URL per environment.
+// route maps a public host to its upstream apiserver host.
 type route struct {
 	Host     string
 	Upstream string

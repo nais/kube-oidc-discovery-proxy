@@ -52,8 +52,6 @@ func run(ctx context.Context, cfg Config, log *slog.Logger) error {
 			}
 			return nil
 		})
-		// Shutdown runs only after ctx is cancelled, so its timeout must derive
-		// from a fresh context rather than the already-cancelled ctx.
 		g.Go(func() error { // #nosec G118 -- shutdown deliberately uses a fresh context, not the cancelled ctx
 			<-ctx.Done()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
