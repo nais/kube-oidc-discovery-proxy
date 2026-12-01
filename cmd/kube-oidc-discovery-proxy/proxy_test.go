@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -155,32 +155,32 @@ func TestProxyServesUpstreamResponse(t *testing.T) {
 }
 
 // TestProxyDoesNotForwardClientRequest verifies that client requests never
-// reach the upstream: on a cold cache they get 503, and only the monitor's
-// canonical GETs are seen upstream.
+// reach the upstream: with no monitor running, a cold cache answers 503 and
+// only an explicit refresh fills it.
 func TestProxyDoesNotForwardClientRequest(t *testing.T) {
-	var mu sync.Mutex
-	var seen []string
-	h, _ := newTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		seen = append(seen, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("X-Evil")+string(b))
-		mu.Unlock()
+	var hits atomic.Int32
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
 		_, _ = io.WriteString(w, testJWKS)
 	})
+	h := publicHandler(map[string]*upstreamCache{proxyHost: c}, discardLogger())
 
 	for _, m := range []string{http.MethodHead, http.MethodGet} {
 		req := httptest.NewRequest(m, "http://"+proxyHost+jwksPath+"?evil=1", strings.NewReader("body"))
 		req.Header.Set("X-Evil", "1")
-		h.ServeHTTP(httptest.NewRecorder(), req)
-	}
-	waitCached(t, h, jwksPath)
-
-	mu.Lock()
-	defer mu.Unlock()
-	for _, s := range seen {
-		if s != "GET "+jwksPath+" " && s != "GET /.well-known/openid-configuration " {
-			t.Errorf("client request leaked upstream: %q", s)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s on cold cache: got %d, want 503", m, rec.Code)
 		}
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("client requests reached upstream: %d hits", got)
+	}
+
+	mustRefresh(t, c, jwksPath)
+	if rec := do(h, http.MethodGet, proxyHost, jwksPath, nil); rec.Body.String() != testJWKS {
+		t.Fatalf("got %q after refresh", rec.Body.String())
 	}
 }
 
