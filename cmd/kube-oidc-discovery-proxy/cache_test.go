@@ -2,13 +2,11 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,35 +44,28 @@ func apiserver(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func mustGet(t *testing.T, c *upstreamCache, path string) *cachedResponse {
+// mustRefresh refreshes path and returns the newly cached response.
+func mustRefresh(t *testing.T, c *upstreamCache, path string) *cachedResponse {
 	t.Helper()
-	e, err := c.get(path)
-	if err != nil {
-		t.Fatalf("get %s: %v", path, err)
+	if err := c.refresh(t.Context(), path); err != nil {
+		t.Fatalf("refresh %s: %v", path, err)
 	}
-	return e
+	return c.cached(path)
 }
 
-func TestUpstreamCacheServesFromCache(t *testing.T) {
-	var hits atomic.Int32
+func TestUpstreamCachePassesThroughHeaders(t *testing.T) {
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "max-age=300")
 		_, _ = io.WriteString(w, testJWKS)
 	})
 
-	for range 3 {
-		e := mustGet(t, c, jwksPath)
-		if string(e.body) != testJWKS {
-			t.Fatalf("unexpected body %q", e.body)
-		}
-		if got := e.header.Get("Cache-Control"); got != "max-age=300" {
-			t.Fatalf("upstream header not passed through: %q", got)
-		}
+	e := mustRefresh(t, c, jwksPath)
+	if string(e.body) != testJWKS {
+		t.Fatalf("unexpected body %q", e.body)
 	}
-	if got := hits.Load(); got != 1 {
-		t.Fatalf("expected 1 upstream hit, got %d", got)
+	if got := e.header.Get("Cache-Control"); got != "max-age=300" {
+		t.Fatalf("upstream header not passed through: %q", got)
 	}
 }
 
@@ -86,7 +77,7 @@ func TestUpstreamCacheDropsNonAllowlistedHeaders(t *testing.T) {
 		_, _ = io.WriteString(w, testJWKS)
 	})
 
-	e := mustGet(t, c, jwksPath)
+	e := mustRefresh(t, c, jwksPath)
 	for k := range e.header {
 		if k != "Content-Type" && k != "Cache-Control" {
 			t.Errorf("unexpected header %q cached", k)
@@ -101,45 +92,9 @@ func TestUpstreamCacheFetchesCanonicalRequest(t *testing.T) {
 		_, _ = io.WriteString(w, testJWKS)
 	})
 
-	mustGet(t, c, jwksPath)
+	mustRefresh(t, c, jwksPath)
 	if got.Method != http.MethodGet || got.URL.Path != jwksPath || got.URL.RawQuery != "" || got.ContentLength != 0 {
 		t.Fatalf("non-canonical upstream request: %s %s?%s len=%d", got.Method, got.URL.Path, got.URL.RawQuery, got.ContentLength)
-	}
-}
-
-func TestUpstreamCacheSingleflightCollapsesConcurrentFetches(t *testing.T) {
-	var hits atomic.Int32
-	// Buffered so extra (non-collapsed) hits fail the assertion instead of
-	// blocking the handler forever.
-	entered := make(chan struct{}, 10)
-	release := make(chan struct{})
-	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-		entered <- struct{}{}
-		<-release
-		_, _ = io.WriteString(w, testJWKS)
-	})
-
-	var wg sync.WaitGroup
-	// First caller triggers the fetch and blocks in the handler.
-	wg.Go(func() { _, _ = c.get(jwksPath) })
-	select {
-	case <-entered: // upstream request is now in flight
-	case <-time.After(2 * time.Second):
-		t.Fatal("upstream request never reached the handler")
-	}
-
-	// Additional callers arrive while the fetch is in flight; they must join the
-	// in-flight singleflight call rather than issue new upstream requests.
-	for range 5 {
-		wg.Go(func() { _, _ = c.get(jwksPath) })
-	}
-	time.Sleep(20 * time.Millisecond) // let late callers register on the group
-	close(release)
-	wg.Wait()
-
-	if got := hits.Load(); got != 1 {
-		t.Fatalf("expected singleflight to collapse to 1 upstream hit, got %d", got)
 	}
 }
 
@@ -147,39 +102,28 @@ func TestUpstreamCacheKeepsStaleWhenUpstreamIsUnavailable(t *testing.T) {
 	srv, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"keys":[{"kid":"fresh"}]}`)
 	})
-	mustGet(t, c, jwksPath) // primes the cache
+	mustRefresh(t, c, jwksPath) // primes the cache
 
 	srv.Close() // upstream now unreachable
 
-	e, err := c.refresh(t.Context(), jwksPath)
-	if err != nil {
-		t.Fatalf("refresh: expected stale response, got error %v", err)
+	if err := c.refresh(t.Context(), jwksPath); err == nil {
+		t.Fatal("refresh: expected error with upstream down")
 	}
-	if string(e.body) != `{"keys":[{"kid":"fresh"}]}` {
-		t.Fatalf("expected stale body, got %q", e.body)
-	}
-	if e := mustGet(t, c, jwksPath); string(e.body) != `{"keys":[{"kid":"fresh"}]}` {
-		t.Fatalf("expected stale body, got %q", e.body)
+	if e := c.cached(jwksPath); e == nil || string(e.body) != `{"keys":[{"kid":"fresh"}]}` {
+		t.Fatalf("expected stale body to be kept, got %v", e)
 	}
 }
 
 func TestUpstreamCacheDoesNotCacheNon200(t *testing.T) {
-	var hits atomic.Int32
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
 		http.Error(w, "nope", http.StatusInternalServerError)
 	})
 
-	c.backoff = 0
-
-	if _, err := c.get(jwksPath); err == nil {
+	if err := c.refresh(t.Context(), jwksPath); err == nil {
 		t.Fatal("expected error for non-200 upstream")
 	}
-	if _, err := c.get(jwksPath); err == nil {
-		t.Fatal("expected error for non-200 upstream")
-	}
-	if got := hits.Load(); got != 2 {
-		t.Fatalf("non-200 must not be cached: expected 2 hits, got %d", got)
+	if e := c.cached(jwksPath); e != nil {
+		t.Fatalf("non-200 must not be cached, got %q", e.body)
 	}
 }
 
@@ -194,21 +138,21 @@ func TestUpstreamCacheGauge(t *testing.T) {
 		return testutil.ToFloat64(c.upstreamUp.WithLabelValues(c.upstream, jwksPath))
 	}
 
-	mustGet(t, c, jwksPath)
+	mustRefresh(t, c, jwksPath)
 	if v := gauge(); v != 1 {
 		t.Errorf("expected gauge 1 after 200, got %v", v)
 	}
 
 	status.Store(http.StatusInternalServerError)
-	_, _ = c.refresh(t.Context(), jwksPath)
+	_ = c.refresh(t.Context(), jwksPath)
 	if v := gauge(); v != 0 {
 		t.Errorf("expected gauge 0 after non-200, got %v", v)
 	}
 
 	status.Store(http.StatusOK)
-	_, _ = c.refresh(t.Context(), jwksPath)
+	_ = c.refresh(t.Context(), jwksPath)
 	srv.Close()
-	_, _ = c.refresh(t.Context(), jwksPath)
+	_ = c.refresh(t.Context(), jwksPath)
 	if v := gauge(); v != 0 {
 		t.Errorf("expected gauge 0 after transport error, got %v", v)
 	}
@@ -237,11 +181,33 @@ func TestMonitorRefreshesAfterTicker(t *testing.T) {
 		_, _ = io.WriteString(w, testJWKS)
 	})
 
-	go c.monitor(t.Context(), []string{jwksPath}, 20*time.Millisecond)
+	go c.monitor(t.Context(), []string{jwksPath}, 20*time.Millisecond, time.Hour)
 
 	waitFor(t, func() bool { return hits.Load() >= 2 })
 	if v := testutil.ToFloat64(c.upstreamUp.WithLabelValues(c.upstream, jwksPath)); v != 1 {
 		t.Errorf("expected gauge 1, got %v", v)
+	}
+}
+
+// TestMonitorRetriesFasterWhileUncached verifies that the monitor uses the
+// retry interval until every path is cached, then falls back to the regular
+// interval.
+func TestMonitorRetriesFasterWhileUncached(t *testing.T) {
+	var hits atomic.Int32
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) < 3 {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, testJWKS)
+	})
+
+	go c.monitor(t.Context(), []string{jwksPath}, time.Hour, 10*time.Millisecond)
+
+	waitFor(t, func() bool { return c.cached(jwksPath) != nil })
+	time.Sleep(50 * time.Millisecond)
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("expected retries to stop once cached, got %d hits", got)
 	}
 }
 
@@ -258,7 +224,7 @@ func TestMonitorStopsOnContextCancellation(t *testing.T) {
 	interval := 20 * time.Millisecond
 	done := make(chan struct{})
 	go func() {
-		c.monitor(ctx, []string{jwksPath}, interval)
+		c.monitor(ctx, []string{jwksPath}, interval, interval)
 		close(done)
 	}()
 
@@ -284,7 +250,7 @@ func TestUpstreamCacheRejectsInvalidBodies(t *testing.T) {
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, body.Load().(string))
 	})
-	mustGet(t, c, jwksPath)
+	mustRefresh(t, c, jwksPath)
 
 	for name, b := range map[string]string{
 		"html":      "<html>captive portal</html>",
@@ -292,40 +258,11 @@ func TestUpstreamCacheRejectsInvalidBodies(t *testing.T) {
 		"oversized": `{"keys":[{"kid":"` + strings.Repeat("a", maxBodyBytes) + `"}]}`,
 	} {
 		body.Store(b)
-		e, err := c.refresh(t.Context(), jwksPath)
-		if err != nil || string(e.body) != testJWKS {
-			t.Errorf("%s: expected last good body to be kept, got %v %.40q", name, err, e)
+		if err := c.refresh(t.Context(), jwksPath); err == nil {
+			t.Errorf("%s: expected refresh to fail", name)
 		}
-	}
-}
-
-func TestUpstreamCacheBacksOffAfterFailure(t *testing.T) {
-	var hits atomic.Int32
-	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-		http.Error(w, "nope", http.StatusInternalServerError)
-	})
-	c.backoff = 50 * time.Millisecond
-
-	for range 5 {
-		_, _ = c.get(jwksPath)
-	}
-	if got := hits.Load(); got != 1 {
-		t.Fatalf("expected 1 upstream hit within backoff, got %d", got)
-	}
-	if _, err := c.get(jwksPath); !errors.Is(err, errRecentFailure) {
-		t.Fatalf("expected errRecentFailure, got %v", err)
-	}
-
-	time.Sleep(c.backoff)
-	_, _ = c.get(jwksPath)
-	if got := hits.Load(); got != 2 {
-		t.Fatalf("expected retry after backoff, got %d hits", got)
-	}
-
-	// The monitor is not subject to the backoff.
-	_, _ = c.refresh(t.Context(), jwksPath)
-	if got := hits.Load(); got != 3 {
-		t.Fatalf("expected monitor refresh to bypass backoff, got %d hits", got)
+		if e := c.cached(jwksPath); string(e.body) != testJWKS {
+			t.Errorf("%s: expected last good body to be kept, got %.40q", name, e.body)
+		}
 	}
 }

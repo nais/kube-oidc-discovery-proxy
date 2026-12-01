@@ -4,8 +4,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// newRegistry returns a dedicated Prometheus registry with no default collectors,
-// and the upstream_up gauge pre-registered on it.
+// newRegistry returns a registry without default collectors, holding the
+// upstream_up gauge.
 func newRegistry() (*prometheus.Registry, *prometheus.GaugeVec) {
 	reg := prometheus.NewRegistry()
 	upstreamUp := prometheus.NewGaugeVec(prometheus.GaugeOpts{

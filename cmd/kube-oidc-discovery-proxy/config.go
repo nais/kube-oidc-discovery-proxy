@@ -1,15 +1,14 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"net/url"
 	"strings"
 )
 
-// route maps an inbound request host to the upstream apiserver host it should
-// be proxied to. Each apiserver is exposed under its own predictable host so a
-// consumer can store one issuer URL per environment.
+// route maps a public host to its upstream apiserver host.
 type route struct {
 	Host     string
 	Upstream string
@@ -39,6 +38,9 @@ func parseFlags(args []string) (Config, error) {
 	flags.Var(targets{routes: &cfg.Routes}, "target", "host=upstream route, repeatable")
 	if err := flags.Parse(args); err != nil {
 		return Config{}, err
+	}
+	if len(cfg.Routes) == 0 {
+		return Config{}, errors.New("at least one --target is required")
 	}
 	return cfg, nil
 }

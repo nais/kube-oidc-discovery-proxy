@@ -25,7 +25,8 @@ Client requests are never forwarded. The proxy fetches the documents itself
 with plain `GET` requests and serves clients from memory, so nothing a client
 sends (method, query, headers, body) reaches the upstream. Only the
 `Content-Type` and `Cache-Control` response headers are passed on. Upstream
-errors are not passed through; clients get a generic `502`.
+errors are not passed through; clients get a generic `503` until a response
+is cached.
 
 The `jwks_uri` in the discovery document is rewritten to
 `https://<proxy host>/openid/v1/jwks` so consumers following it reach the
@@ -70,8 +71,9 @@ The discovery document and JWKS rarely change, so successful upstream responses 
 
 A response is only cached if it is a `200` with a well-formed document (a
 discovery document with `issuer` and `jwks_uri`, or a JWKS with at least one
-key) no larger than 1 MiB. When nothing is cached yet and a fetch fails, client
-requests get an immediate `502` for 5 seconds instead of reaching the upstream.
+key) no larger than 1 MiB. Only the monitor fetches from the upstream; client
+requests never do. While a path has nothing cached, the monitor retries every
+5 seconds and clients get `503`.
 
 ## Local development
 

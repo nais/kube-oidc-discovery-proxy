@@ -56,7 +56,7 @@ run = "govulncheck ./..."
 
 [tasks."check:helm-lint"]
 description = "Lint helm chart"
-run = "helm lint --strict ./charts"
+run = "helm lint --strict ./charts --set 'upstreams={apiserver.dev-fss.nais.io}'"
 
 [tasks.fmt]
 description = "Format all code"

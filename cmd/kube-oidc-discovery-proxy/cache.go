@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,44 +9,32 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
-	// maxBodyBytes caps a cached response. Discovery documents and JWKS are tiny.
-	maxBodyBytes = 1 << 20 // 1 MiB
-	// fetchTimeout bounds a single upstream request.
-	fetchTimeout = 10 * time.Second
-	// monitorInterval is the cadence at which the background monitor refreshes
-	// cached upstream responses.
+	maxBodyBytes    = 1 << 20 // 1 MiB
+	fetchTimeout    = 10 * time.Second
 	monitorInterval = time.Minute
-	// failureBackoff is how long a failed fetch for an uncached path is
-	// remembered. Client requests in that window get an immediate error instead
-	// of reaching the upstream, so internet traffic cannot hammer an unhealthy
-	// apiserver.
-	failureBackoff = 5 * time.Second
+	// retryInterval applies while any path is uncached, so pods become ready
+	// soon after the upstream recovers.
+	retryInterval = 5 * time.Second
 )
 
-var errRecentFailure = errors.New("upstream fetch failed recently")
-
-// passthroughHeaders are the only upstream response headers served to
-// clients. Everything else (audit IDs, flow-control UIDs, ...) is internal to
-// the apiserver and must not leak.
+// passthroughHeaders are the only upstream headers served. The rest (audit
+// IDs, ...) are internal to the apiserver.
 var passthroughHeaders = []string{"Content-Type", "Cache-Control"}
 
-// cachedResponse is an immutable, fully buffered snapshot of a successful
-// upstream response.
+// cachedResponse is an immutable snapshot of a successful upstream response.
 type cachedResponse struct {
 	header http.Header
 	body   []byte
 }
 
-// write serves the snapshot. For HEAD requests net/http discards the body.
+// write serves the snapshot. net/http drops the body for HEAD.
 func (e *cachedResponse) write(w http.ResponseWriter) {
 	h := w.Header()
 	for k, v := range e.header {
@@ -59,88 +46,87 @@ func (e *cachedResponse) write(w http.ResponseWriter) {
 	_, _ = w.Write(e.body) // #nosec G705 -- validated JSON from a fixed, configured upstream, served with nosniff
 }
 
-// upstreamCache holds the last successful response for each path of one
-// upstream apiserver. Upstream requests are always built by the proxy itself,
-// never derived from a client request, so clients cannot influence what gets
-// fetched or cached. singleflight collapses concurrent fetches of the same path.
+// upstreamCache holds the last good response per path for one upstream. Only
+// the monitor fetches; clients only read.
 type upstreamCache struct {
 	upstream   string
 	publicHost string
 	transport  http.RoundTripper
 	log        *slog.Logger
 	upstreamUp *prometheus.GaugeVec
-	backoff    time.Duration
 
-	sf       singleflight.Group
-	mu       sync.RWMutex
-	entries  map[string]*cachedResponse
-	failedAt map[string]time.Time
+	mu      sync.RWMutex
+	entries map[string]*cachedResponse
 }
 
 func newUpstreamCache(r route, transport http.RoundTripper, log *slog.Logger, upstreamUp *prometheus.GaugeVec) *upstreamCache {
+	// Export the gauge before the first refresh.
+	for _, path := range allowedPaths {
+		upstreamUp.WithLabelValues(r.Upstream, path).Set(0)
+	}
 	return &upstreamCache{
 		upstream:   r.Upstream,
 		publicHost: r.Host,
 		transport:  transport,
 		log:        log,
 		upstreamUp: upstreamUp,
-		backoff:    failureBackoff,
 		entries:    make(map[string]*cachedResponse),
-		failedAt:   make(map[string]time.Time),
 	}
 }
 
-// get returns the cached response for path, fetching it from upstream if
-// nothing is cached yet and no fetch failed recently. The fetch is detached
-// from any client request so a cancelled client cannot abort a fetch shared
-// via singleflight.
-func (c *upstreamCache) get(path string) (*cachedResponse, error) {
+func (c *upstreamCache) cached(path string) *cachedResponse {
 	c.mu.RLock()
-	e, failedAt := c.entries[path], c.failedAt[path]
-	c.mu.RUnlock()
-	if e != nil {
-		return e, nil
-	}
-	if time.Since(failedAt) < c.backoff {
-		return nil, errRecentFailure
-	}
-	return c.refresh(context.Background(), path)
+	defer c.mu.RUnlock()
+	return c.entries[path]
 }
 
-// refresh fetches path from upstream and caches the result on success. On
-// failure the previous entry, if any, is kept and returned so token validation
-// keeps working through upstream outages.
-func (c *upstreamCache) refresh(ctx context.Context, path string) (*cachedResponse, error) {
-	v, err, _ := c.sf.Do(path, func() (any, error) {
-		e, err := c.fetch(ctx, path)
-		if err != nil {
-			c.upstreamUp.WithLabelValues(c.upstream, path).Set(0)
-			if stale := c.cached(path); stale != nil {
-				safePath := strings.ReplaceAll(path, "\n", "")
-				safePath = strings.ReplaceAll(safePath, "\r", "")
-				c.log.With("path", safePath, "err", err).Warn("upstream fetch failed, keeping cached response")
-				return stale, nil
+// monitor is the only caller of refresh. It polls every interval, or every
+// retry while any path is uncached. It logs failures and the first success
+// after one, so recovery is visible without logging every refresh.
+func (c *upstreamCache) monitor(ctx context.Context, paths []string, interval, retry time.Duration) {
+	healthy := make(map[string]bool, len(paths))
+	for {
+		wait := interval
+		for _, path := range paths {
+			if ctx.Err() != nil {
+				return
 			}
-			c.mu.Lock()
-			c.failedAt[path] = time.Now()
-			c.mu.Unlock()
-			return nil, err
+			err := c.refresh(ctx, path)
+			switch {
+			case err != nil:
+				c.log.With("path", path, "err", err).Warn("upstream refresh failed")
+			case !healthy[path]:
+				c.log.With("path", path).Info("upstream refresh succeeded")
+			}
+			healthy[path] = err == nil
+			if c.cached(path) == nil {
+				wait = retry
+			}
 		}
-		c.upstreamUp.WithLabelValues(c.upstream, path).Set(1)
-		c.mu.Lock()
-		c.entries[path] = e
-		delete(c.failedAt, path)
-		c.mu.Unlock()
-		return e, nil
-	})
-	if err != nil {
-		return nil, err
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
-	return v.(*cachedResponse), nil
 }
 
-// fetch performs a canonical GET for path against the upstream and buffers the
-// response.
+// refresh caches path on success. On failure the previous entry is kept, so
+// token validation keeps working through upstream outages.
+func (c *upstreamCache) refresh(ctx context.Context, path string) error {
+	e, err := c.fetch(ctx, path)
+	if err != nil {
+		c.upstreamUp.WithLabelValues(c.upstream, path).Set(0)
+		return err
+	}
+	c.upstreamUp.WithLabelValues(c.upstream, path).Set(1)
+	c.mu.Lock()
+	c.entries[path] = e
+	c.mu.Unlock()
+	return nil
+}
+
 func (c *upstreamCache) fetch(ctx context.Context, path string) (*cachedResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
@@ -162,8 +148,7 @@ func (c *upstreamCache) fetch(ctx context.Context, path string) (*cachedResponse
 		return nil, fmt.Errorf("unexpected upstream status %d", resp.StatusCode)
 	}
 
-	// Read one byte past the limit so an oversized body is rejected rather
-	// than silently truncated.
+	// Read one extra byte so oversized bodies are rejected, not truncated.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
 		return nil, err
@@ -184,38 +169,4 @@ func (c *upstreamCache) fetch(ctx context.Context, path string) (*cachedResponse
 	}
 
 	return &cachedResponse{header: header, body: body}, nil
-}
-
-func (c *upstreamCache) cached(path string) *cachedResponse {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.entries[path]
-}
-
-// monitor refreshes every path immediately and then every interval, keeping
-// the cache and the upstream_up gauge current without client traffic. It
-// returns when ctx is cancelled.
-func (c *upstreamCache) monitor(ctx context.Context, paths []string, interval time.Duration) {
-	poll := func() {
-		for _, path := range paths {
-			if ctx.Err() != nil {
-				return
-			}
-			if _, err := c.refresh(ctx, path); err != nil {
-				c.log.With("path", path, "err", err).Warn("upstream refresh failed")
-			}
-		}
-	}
-
-	poll()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			poll()
-		}
-	}
 }

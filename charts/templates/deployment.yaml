@@ -1,3 +1,6 @@
+{{- if not .Values.upstreams }}
+{{- fail "upstreams must list at least one apiserver host" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -12,21 +12,17 @@ const (
 	jwksPath      = "/openid/v1/jwks"
 )
 
-// mediaTypes is the media type the apiserver serves for each path. It answers
-// any other Accept header with 406 Not Acceptable.
+// mediaTypes is what the apiserver serves per path. Other Accept values get 406.
 var mediaTypes = map[string]string{
 	discoveryPath: "application/json",
 	jwksPath:      "application/jwk-set+json",
 }
 
-// prepareDocument checks that body is a plausible document for path and
-// returns the bytes to cache. A cached entry outlives upstream outages, so
-// anything malformed (an HTML error page, a truncated body, ...) must never be
-// stored.
+// prepareDocument validates body and returns the bytes to cache. Cached
+// entries outlive outages, so malformed bodies must never be stored.
 //
-// The discovery document's jwks_uri is rewritten to point at publicHost, since
-// the upstream's own URL is not reachable for consumers. The issuer is left
-// untouched: it must match the iss claim of tokens minted by the cluster.
+// The discovery jwks_uri is rewritten to publicHost, as the upstream URL is
+// unreachable for consumers. The issuer is kept: it must match the iss claim.
 func prepareDocument(path string, body []byte, publicHost string) ([]byte, error) {
 	switch path {
 	case discoveryPath:

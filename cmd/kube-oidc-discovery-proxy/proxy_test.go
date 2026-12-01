@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -23,6 +23,12 @@ func newTestProxy(t *testing.T, h http.HandlerFunc) (public, internal http.Handl
 		t.Fatalf("newHandlers: %v", err)
 	}
 	return public, internal
+}
+
+// waitCached waits until the public handler serves path from the cache.
+func waitCached(t *testing.T, h http.Handler, path string) {
+	t.Helper()
+	waitFor(t, func() bool { return do(h, http.MethodGet, proxyHost, path, nil).Code == http.StatusOK })
 }
 
 func do(h http.Handler, method, host, target string, body io.Reader) *httptest.ResponseRecorder {
@@ -67,9 +73,10 @@ func TestReadyzWaitsForCache(t *testing.T) {
 	}
 
 	// Only the JWKS is valid, so the route is never fully cached.
-	_, partial := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+	partialPublic, partial := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, testJWKS)
 	})
+	waitCached(t, partialPublic, jwksPath)
 	if got := readyz(partial); got != http.StatusServiceUnavailable {
 		t.Errorf("readyz with partially cached route: got %d, want 503", got)
 	}
@@ -88,6 +95,7 @@ func TestProxyRejectsUnknownHostPathAndMethod(t *testing.T) {
 	h, _ := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, testJWKS)
 	})
+	waitCached(t, h, jwksPath)
 
 	tests := []struct {
 		name     string
@@ -132,6 +140,7 @@ func TestProxyServesUpstreamResponse(t *testing.T) {
 		w.Header().Set("Audit-Id", "internal")
 		_, _ = io.WriteString(w, testJWKS)
 	})
+	waitCached(t, h, jwksPath)
 
 	rec := do(h, http.MethodGet, proxyHost, jwksPath, nil)
 	if rec.Code != http.StatusOK || rec.Body.String() != testJWKS {
@@ -145,35 +154,33 @@ func TestProxyServesUpstreamResponse(t *testing.T) {
 	}
 }
 
-// TestProxyDoesNotForwardClientRequest verifies that nothing a client controls
-// beyond host and path reaches the upstream, and that a HEAD request on a cold
-// cache cannot poison the cache with an empty body.
+// TestProxyDoesNotForwardClientRequest verifies that client requests never
+// reach the upstream: with no monitor running, a cold cache answers 503 and
+// only an explicit refresh fills it.
 func TestProxyDoesNotForwardClientRequest(t *testing.T) {
-	var mu sync.Mutex
-	var seen []string
-	h, _ := newTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		seen = append(seen, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("X-Evil")+string(b))
-		mu.Unlock()
+	var hits atomic.Int32
+	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
 		_, _ = io.WriteString(w, testJWKS)
 	})
+	h := publicHandler(map[string]*upstreamCache{proxyHost: c}, discardLogger())
 
-	req := httptest.NewRequest(http.MethodHead, "http://"+proxyHost+jwksPath+"?evil=1", nil)
-	req.Header.Set("X-Evil", "1")
-	h.ServeHTTP(httptest.NewRecorder(), req)
-
-	rec := do(h, http.MethodGet, proxyHost, jwksPath, nil)
-	if rec.Body.String() != testJWKS {
-		t.Fatalf("cache poisoned by HEAD: GET body %q", rec.Body.String())
+	for _, m := range []string{http.MethodHead, http.MethodGet} {
+		req := httptest.NewRequest(m, "http://"+proxyHost+jwksPath+"?evil=1", strings.NewReader("body"))
+		req.Header.Set("X-Evil", "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s on cold cache: got %d, want 503", m, rec.Code)
+		}
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("client requests reached upstream: %d hits", got)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	for _, s := range seen {
-		if s != "GET "+jwksPath+" " && s != "GET /.well-known/openid-configuration " {
-			t.Errorf("client request leaked upstream: %q", s)
-		}
+	mustRefresh(t, c, jwksPath)
+	if rec := do(h, http.MethodGet, proxyHost, jwksPath, nil); rec.Body.String() != testJWKS {
+		t.Fatalf("got %q after refresh", rec.Body.String())
 	}
 }
 
@@ -184,8 +191,8 @@ func TestProxyHidesUpstreamErrors(t *testing.T) {
 	})
 
 	rec := do(h, http.MethodGet, proxyHost, jwksPath, nil)
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("got %d, want 502", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("got %d, want 503", rec.Code)
 	}
 	if strings.Contains(rec.Body.String(), "anonymous") || rec.Header().Get("Audit-Id") != "" {
 		t.Errorf("upstream error leaked: %q %v", rec.Body.String(), rec.Header())
@@ -200,6 +207,7 @@ func TestProxyRewritesDiscoveryJWKSURI(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, testJWKS)
 	})
+	waitCached(t, h, discoveryPath)
 
 	rec := do(h, http.MethodGet, proxyHost, discoveryPath, nil)
 	if !strings.Contains(rec.Body.String(), `"jwks_uri":"https://`+proxyHost+jwksPath+`"`) {
