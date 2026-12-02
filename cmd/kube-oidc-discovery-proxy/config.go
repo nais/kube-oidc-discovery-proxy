@@ -6,19 +6,15 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-)
 
-// route maps a public host to its upstream apiserver host.
-type route struct {
-	Host     string
-	Upstream string
-}
+	"github.com/nais/kube-oidc-discovery-proxy/internal/proxy"
+)
 
 type Config struct {
 	BindAddress         string
 	InternalBindAddress string
 	LogLevel            string
-	Routes              []route
+	Routes              []proxy.Route
 }
 
 func DefaultConfig() Config {
@@ -35,7 +31,14 @@ func parseFlags(args []string) (Config, error) {
 	flags.StringVar(&cfg.BindAddress, "bind-address", cfg.BindAddress, "address to serve proxied documents on")
 	flags.StringVar(&cfg.InternalBindAddress, "internal-bind-address", cfg.InternalBindAddress, "address to serve /internal/* (health, readiness, metrics) on")
 	flags.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "which log level to output")
-	flags.Var(targets{routes: &cfg.Routes}, "target", "host=upstream route, repeatable")
+	flags.Func("target", "host=upstream route, repeatable", func(value string) error {
+		host, upstream, ok := strings.Cut(value, "=")
+		if !ok || !isHost(host) || !isHost(upstream) {
+			return fmt.Errorf("target must be host=upstream with bare host[:port] values, got %q", value)
+		}
+		cfg.Routes = append(cfg.Routes, proxy.Route{Host: host, Upstream: upstream})
+		return nil
+	})
 	if err := flags.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -43,31 +46,6 @@ func parseFlags(args []string) (Config, error) {
 		return Config{}, errors.New("at least one --target is required")
 	}
 	return cfg, nil
-}
-
-// targets is a flag.Value accepting repeated host=upstream pairs.
-type targets struct {
-	routes *[]route
-}
-
-func (t targets) String() string {
-	if t.routes == nil {
-		return ""
-	}
-	parts := make([]string, 0, len(*t.routes))
-	for _, r := range *t.routes {
-		parts = append(parts, r.Host+"="+r.Upstream)
-	}
-	return strings.Join(parts, ",")
-}
-
-func (t targets) Set(v string) error {
-	host, upstream, ok := strings.Cut(v, "=")
-	if !ok || !isHost(host) || !isHost(upstream) {
-		return fmt.Errorf("target must be host=upstream with bare host[:port] values, got %q", v)
-	}
-	*t.routes = append(*t.routes, route{Host: host, Upstream: upstream})
-	return nil
 }
 
 // isHost reports whether s is a bare host[:port] with no scheme, userinfo,

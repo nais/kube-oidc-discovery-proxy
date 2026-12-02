@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"context"
@@ -12,12 +12,20 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+// Route maps a public host to its upstream apiserver host. Both are bare
+// host[:port] values.
+type Route struct {
+	Host     string
+	Upstream string
+}
+
 // allowedPaths are the only paths served.
 var allowedPaths = []string{discoveryPath, jwksPath}
 
-// newHandlers returns the public handler and the internal handler (health,
-// readiness, metrics), meant for separate listeners.
-func newHandlers(ctx context.Context, routes []route, transport http.RoundTripper, log *slog.Logger) (public, internal http.Handler, err error) {
+// NewHandlers returns the public handler and the internal handler (health,
+// readiness, metrics), meant for separate listeners. It starts background
+// refreshes for each route that stop when ctx is canceled.
+func NewHandlers(ctx context.Context, routes []Route, transport http.RoundTripper, log *slog.Logger) (public, internal http.Handler, err error) {
 	seen := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
 		if _, dup := seen[r.Host]; dup {
@@ -28,9 +36,9 @@ func newHandlers(ctx context.Context, routes []route, transport http.RoundTrippe
 
 	reg, upstreamUp := newRegistry()
 
-	caches := make(map[string]*upstreamCache, len(routes))
+	caches := make(map[string]*routeCache, len(routes))
 	for _, r := range routes {
-		c := newUpstreamCache(r, transport, log.With("upstream", r.Upstream), upstreamUp)
+		c := newRouteCache(r, transport, log.With("upstream", r.Upstream), upstreamUp)
 		go c.monitor(ctx, allowedPaths, monitorInterval, retryInterval)
 		caches[r.Host] = c
 		log.With("host", r.Host, "upstream", r.Upstream).Info("registered route")
@@ -45,7 +53,7 @@ func sanitizeForLog(s string) string {
 	return s
 }
 
-func publicHandler(caches map[string]*upstreamCache, log *slog.Logger) http.Handler {
+func publicHandler(caches map[string]*routeCache, log *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !slices.Contains(allowedPaths, r.URL.Path) {
 			http.NotFound(w, r)
@@ -72,7 +80,7 @@ func publicHandler(caches map[string]*upstreamCache, log *slog.Logger) http.Hand
 	})
 }
 
-func internalHandler(caches map[string]*upstreamCache, reg *prometheus.Registry) http.Handler {
+func internalHandler(caches map[string]*routeCache, reg *prometheus.Registry) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /internal/healthz", func(w http.ResponseWriter, _ *http.Request) {

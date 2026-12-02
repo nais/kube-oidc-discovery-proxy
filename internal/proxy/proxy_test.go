@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"io"
@@ -17,10 +17,10 @@ func newTestProxy(t *testing.T, h http.HandlerFunc) (public, internal http.Handl
 	t.Helper()
 	srv := httptest.NewTLSServer(apiserver(h))
 	t.Cleanup(srv.Close)
-	routes := []route{{Host: proxyHost, Upstream: srv.Listener.Addr().String()}}
-	public, internal, err := newHandlers(t.Context(), routes, srv.Client().Transport, discardLogger())
+	routes := []Route{{Host: proxyHost, Upstream: srv.Listener.Addr().String()}}
+	public, internal, err := NewHandlers(t.Context(), routes, srv.Client().Transport, discardLogger())
 	if err != nil {
-		t.Fatalf("newHandlers: %v", err)
+		t.Fatalf("NewHandlers: %v", err)
 	}
 	return public, internal
 }
@@ -39,9 +39,9 @@ func do(h http.Handler, method, host, target string, body io.Reader) *httptest.R
 }
 
 func TestHealthzAlways200(t *testing.T) {
-	_, h, err := newHandlers(t.Context(), nil, http.DefaultTransport, discardLogger())
+	_, h, err := NewHandlers(t.Context(), nil, http.DefaultTransport, discardLogger())
 	if err != nil {
-		t.Fatalf("newHandlers: %v", err)
+		t.Fatalf("NewHandlers: %v", err)
 	}
 
 	for _, host := range []string{"", "some.other.host", "internal"} {
@@ -121,11 +121,11 @@ func TestProxyRejectsUnknownHostPathAndMethod(t *testing.T) {
 }
 
 func TestNewHandlerRejectsDuplicateRouteHosts(t *testing.T) {
-	routes := []route{
+	routes := []Route{
 		{Host: "dup.proxy.test", Upstream: "upstream1.example.com"},
 		{Host: "dup.proxy.test", Upstream: "upstream2.example.com"},
 	}
-	_, _, err := newHandlers(t.Context(), routes, http.DefaultTransport, discardLogger())
+	_, _, err := NewHandlers(t.Context(), routes, http.DefaultTransport, discardLogger())
 	if err == nil {
 		t.Fatal("expected error for duplicate host, got nil")
 	}
@@ -163,7 +163,7 @@ func TestProxyDoesNotForwardClientRequest(t *testing.T) {
 		hits.Add(1)
 		_, _ = io.WriteString(w, testJWKS)
 	})
-	h := publicHandler(map[string]*upstreamCache{proxyHost: c}, discardLogger())
+	h := publicHandler(map[string]*routeCache{proxyHost: c}, discardLogger())
 
 	for _, m := range []string{http.MethodHead, http.MethodGet} {
 		req := httptest.NewRequest(m, "http://"+proxyHost+jwksPath+"?evil=1", strings.NewReader("body"))

@@ -2,6 +2,8 @@ package main
 
 import (
 	"testing"
+
+	"github.com/nais/kube-oidc-discovery-proxy/internal/proxy"
 )
 
 func TestParseFlagsDefaults(t *testing.T) {
@@ -35,7 +37,7 @@ func TestParseFlags(t *testing.T) {
 	if cfg.BindAddress != ":9090" || cfg.InternalBindAddress != ":9091" || cfg.LogLevel != "debug" {
 		t.Fatalf("unexpected config: %#v", cfg)
 	}
-	wantRoutes := []route{
+	wantRoutes := []proxy.Route{
 		{Host: "one.proxy.test", Upstream: "one.example.com"},
 		{Host: "two.proxy.test", Upstream: "two.example.com"},
 	}

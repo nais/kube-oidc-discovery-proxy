@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"context"
@@ -19,9 +19,7 @@ const (
 	maxBodyBytes    = 1 << 20 // 1 MiB
 	fetchTimeout    = 10 * time.Second
 	monitorInterval = time.Minute
-	// retryInterval applies while any path is uncached, so pods become ready
-	// soon after the upstream recovers.
-	retryInterval = 5 * time.Second
+	retryInterval   = 5 * time.Second
 )
 
 // passthroughHeaders are the only upstream headers served. The rest (audit
@@ -46,9 +44,9 @@ func (e *cachedResponse) write(w http.ResponseWriter) {
 	_, _ = w.Write(e.body) // #nosec G705 -- validated JSON from a fixed, configured upstream, served with nosniff
 }
 
-// upstreamCache holds the last good response per path for one upstream. Only
+// routeCache holds the last good response per path for one public host. Only
 // the monitor fetches; clients only read.
-type upstreamCache struct {
+type routeCache struct {
 	upstream   string
 	publicHost string
 	transport  http.RoundTripper
@@ -59,12 +57,12 @@ type upstreamCache struct {
 	entries map[string]*cachedResponse
 }
 
-func newUpstreamCache(r route, transport http.RoundTripper, log *slog.Logger, upstreamUp *prometheus.GaugeVec) *upstreamCache {
+func newRouteCache(r Route, transport http.RoundTripper, log *slog.Logger, upstreamUp *prometheus.GaugeVec) *routeCache {
 	// Export the gauge before the first refresh.
 	for _, path := range allowedPaths {
 		upstreamUp.WithLabelValues(r.Upstream, path).Set(0)
 	}
-	return &upstreamCache{
+	return &routeCache{
 		upstream:   r.Upstream,
 		publicHost: r.Host,
 		transport:  transport,
@@ -74,17 +72,15 @@ func newUpstreamCache(r route, transport http.RoundTripper, log *slog.Logger, up
 	}
 }
 
-func (c *upstreamCache) cached(path string) *cachedResponse {
+func (c *routeCache) cached(path string) *cachedResponse {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.entries[path]
 }
 
-// monitor is the only caller of refresh. It polls every interval, or every
-// retry while any path is uncached. It logs failures and the first success
-// after one, so recovery is visible without logging every refresh.
-func (c *upstreamCache) monitor(ctx context.Context, paths []string, interval, retry time.Duration) {
-	healthy := make(map[string]bool, len(paths))
+// monitor logs failures, the first success, and recovery after a failure.
+func (c *routeCache) monitor(ctx context.Context, paths []string, interval, retry time.Duration) {
+	lastRefreshOK := make(map[string]bool, len(paths))
 	for {
 		wait := interval
 		for _, path := range paths {
@@ -95,10 +91,12 @@ func (c *upstreamCache) monitor(ctx context.Context, paths []string, interval, r
 			switch {
 			case err != nil:
 				c.log.With("path", path, "err", err).Warn("upstream refresh failed")
-			case !healthy[path]:
+			case !lastRefreshOK[path]:
 				c.log.With("path", path).Info("upstream refresh succeeded")
 			}
-			healthy[path] = err == nil
+			lastRefreshOK[path] = err == nil
+			// Retry faster only while a document is missing. A failed refresh
+			// leaves any previously cached document usable.
 			if c.cached(path) == nil {
 				wait = retry
 			}
@@ -114,7 +112,7 @@ func (c *upstreamCache) monitor(ctx context.Context, paths []string, interval, r
 
 // refresh caches path on success. On failure the previous entry is kept, so
 // token validation keeps working through upstream outages.
-func (c *upstreamCache) refresh(ctx context.Context, path string) error {
+func (c *routeCache) refresh(ctx context.Context, path string) error {
 	e, err := c.fetch(ctx, path)
 	if err != nil {
 		c.upstreamUp.WithLabelValues(c.upstream, path).Set(0)
@@ -127,7 +125,7 @@ func (c *upstreamCache) refresh(ctx context.Context, path string) error {
 	return nil
 }
 
-func (c *upstreamCache) fetch(ctx context.Context, path string) (*cachedResponse, error) {
+func (c *routeCache) fetch(ctx context.Context, path string) (*cachedResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 

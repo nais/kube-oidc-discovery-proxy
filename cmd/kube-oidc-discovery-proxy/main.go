@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+
+	"github.com/nais/kube-oidc-discovery-proxy/internal/proxy"
 )
 
 func main() {
@@ -35,7 +37,7 @@ func main() {
 }
 
 func run(ctx context.Context, cfg Config, log *slog.Logger) error {
-	public, internal, err := newHandlers(ctx, cfg.Routes, http.DefaultTransport, log)
+	public, internal, err := proxy.NewHandlers(ctx, cfg.Routes, http.DefaultTransport, log)
 	if err != nil {
 		return err
 	}

@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"context"
@@ -24,11 +24,11 @@ func newTestGauge() *prometheus.GaugeVec {
 }
 
 // newTestUpstream starts a TLS upstream and returns a cache pointing at it.
-func newTestUpstream(t *testing.T, h http.HandlerFunc) (*httptest.Server, *upstreamCache) {
+func newTestUpstream(t *testing.T, h http.HandlerFunc) (*httptest.Server, *routeCache) {
 	t.Helper()
 	srv := httptest.NewTLSServer(apiserver(h))
 	t.Cleanup(srv.Close)
-	c := newUpstreamCache(route{Host: "proxy.test", Upstream: srv.Listener.Addr().String()}, srv.Client().Transport, discardLogger(), newTestGauge())
+	c := newRouteCache(Route{Host: "proxy.test", Upstream: srv.Listener.Addr().String()}, srv.Client().Transport, discardLogger(), newTestGauge())
 	return srv, c
 }
 
@@ -45,7 +45,7 @@ func apiserver(h http.HandlerFunc) http.HandlerFunc {
 }
 
 // mustRefresh refreshes path and returns the newly cached response.
-func mustRefresh(t *testing.T, c *upstreamCache, path string) *cachedResponse {
+func mustRefresh(t *testing.T, c *routeCache, path string) *cachedResponse {
 	t.Helper()
 	if err := c.refresh(t.Context(), path); err != nil {
 		t.Fatalf("refresh %s: %v", path, err)
@@ -53,7 +53,7 @@ func mustRefresh(t *testing.T, c *upstreamCache, path string) *cachedResponse {
 	return c.cached(path)
 }
 
-func TestUpstreamCachePassesThroughHeaders(t *testing.T) {
+func TestRouteCachePassesThroughHeaders(t *testing.T) {
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "max-age=300")
@@ -69,7 +69,7 @@ func TestUpstreamCachePassesThroughHeaders(t *testing.T) {
 	}
 }
 
-func TestUpstreamCacheDropsNonAllowlistedHeaders(t *testing.T) {
+func TestRouteCacheDropsNonAllowlistedHeaders(t *testing.T) {
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Audit-Id", "internal")
 		w.Header().Set("X-Kubernetes-Pf-Flowschema-Uid", "internal")
@@ -85,7 +85,7 @@ func TestUpstreamCacheDropsNonAllowlistedHeaders(t *testing.T) {
 	}
 }
 
-func TestUpstreamCacheFetchesCanonicalRequest(t *testing.T) {
+func TestRouteCacheFetchesCanonicalRequest(t *testing.T) {
 	var got *http.Request
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		got = r.Clone(context.Background())
@@ -98,7 +98,7 @@ func TestUpstreamCacheFetchesCanonicalRequest(t *testing.T) {
 	}
 }
 
-func TestUpstreamCacheKeepsStaleWhenUpstreamIsUnavailable(t *testing.T) {
+func TestRouteCacheKeepsStaleWhenUpstreamIsUnavailable(t *testing.T) {
 	srv, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"keys":[{"kid":"fresh"}]}`)
 	})
@@ -114,7 +114,7 @@ func TestUpstreamCacheKeepsStaleWhenUpstreamIsUnavailable(t *testing.T) {
 	}
 }
 
-func TestUpstreamCacheDoesNotCacheNon200(t *testing.T) {
+func TestRouteCacheDoesNotCacheNon200(t *testing.T) {
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "nope", http.StatusInternalServerError)
 	})
@@ -127,7 +127,7 @@ func TestUpstreamCacheDoesNotCacheNon200(t *testing.T) {
 	}
 }
 
-func TestUpstreamCacheGauge(t *testing.T) {
+func TestRouteCacheGauge(t *testing.T) {
 	status := atomic.Int32{}
 	status.Store(http.StatusOK)
 	srv, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -244,7 +244,7 @@ func TestMonitorStopsOnContextCancellation(t *testing.T) {
 	}
 }
 
-func TestUpstreamCacheRejectsInvalidBodies(t *testing.T) {
+func TestRouteCacheRejectsInvalidBodies(t *testing.T) {
 	var body atomic.Value
 	body.Store(testJWKS)
 	_, c := newTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {

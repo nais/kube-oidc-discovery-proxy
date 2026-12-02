@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"net/http"
@@ -8,9 +8,9 @@ import (
 )
 
 func TestMetricsScrapeContainsUpstreamUp(t *testing.T) {
-	routes := []route{{Host: "proxy.test", Upstream: "upstream.example.com"}}
+	routes := []Route{{Host: "proxy.test", Upstream: "upstream.example.com"}}
 
-	_, h, err := newHandlers(t.Context(), routes, http.DefaultTransport, discardLogger())
+	_, h, err := NewHandlers(t.Context(), routes, http.DefaultTransport, discardLogger())
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
 	}
