@@ -1,2 +1,3 @@
 /kube-oidc-discovery-proxy
+/cmd/kube-oidc-discovery-proxy/kube-oidc-discovery-proxy
 *.tgz
